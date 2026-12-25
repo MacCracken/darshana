@@ -636,14 +636,14 @@ fn tty_isatty_is_per_fd() {
 # of waking the poll loop, so the consumer's teardown — alt-screen
 # leave, cursor show, `tty_cooked()` — never ran and the user landed
 # back in a raw, alt-screened shell. Reproduced under RLIMIT_NOFILE=3
-# and covered by tests/darshana.tcyr.
+# and covered by tests/darshana.tcyr; the AGNOS peer's rollback by
+# tests/agnos_live.cyr (v1.7.1).
 #
 # The rollback deliberately uses SIG_UNBLOCK of the added bits rather
 # than SIG_SETMASK of the captured mask: `how` 0 and 1 are the only two
 # values every target names explicitly. The AGNOS kernel's sigprocmask#17
-# handles 0 and 1 by name and stores any other `how` verbatim; mirshi
-# does name SIG_SETMASK, but the bare kernel does not. (Corrected v1.1.4:
-# this used to attribute the fall-through to mirshi.)
+# handles 0 and 1 by name and stores any other `how` verbatim, and since
+# 1.12.2 mirshi does the same.
 #
 # The SIG_BLOCK installed here persists on the thread until explicitly
 # undone — closing the returned fd does NOT unblock the signals. Pair
@@ -882,7 +882,7 @@ fn tty_winsize_px(fd, out_rows, out_cols, out_xpix, out_ypix) {
 # 1 yes, -1 no. Asked once, with console_mode's query (0, 0), which changes
 # nothing. Both calls arrived in agnos 1.57.13, and a kernel cannot lose one
 # mid-process. Asking once also keeps a process quiet under an emulator that
-# lacks them: mirshi 1.11.3 prints a line for every unknown call.
+# lacks them: mirshi before 1.12.1 prints a line for each one it lacks.
 var _agnos_tty_calls = 0;
 
 # 1 if this kernel has the console-mode and fd-kind calls, 0 if not.
@@ -933,14 +933,14 @@ fn tty_isatty(fd) {
 # strict 1/0 predicate.
 #
 # 1 on agnos 1.57.13 and later, which have fd_kind#111. 0 on an older
-# kernel and under an emulator without the call (mirshi 1.11.3), where
+# kernel and under an emulator without the call (mirshi before 1.12.1), where
 # `tty_isatty` is 1 whenever the console is up, for a pipe or a file too.
 # On a 0, a 1 from `tty_isatty` does not show that `fd` is a terminal, so
 # do not write escapes on it alone.
 #
 # It reads the same once-per-process probe as `tty_isatty` (console_mode#110's
 # query, which changes nothing) and shares its cached answer, so asking both
-# costs at most one probe, and under mirshi 1.11.3 one
+# costs at most one probe, and under mirshi before 1.12.1 one
 # `mirshi: ENOSYS agnos#110 -> -1` line.
 fn tty_isatty_is_per_fd() {
     return _agnos_has_tty_calls();
@@ -1080,9 +1080,8 @@ var TTY_SIGMASK_PIPE  = 0x2000;
 # the same values on agnos as on Linux.
 #
 # SFD_CLOEXEC is passed for parity with the Linux peer's CLOEXEC
-# discipline. mirshi's MVP signalfd is an opaque supervisor-side fd (no execve
-# fd-inheritance across the ptrace boundary) and is always non-blocking, so it
-# stores `flags` but does not act on them.
+# discipline. Neither the agnos kernel nor mirshi reads signalfd#18's `flags`:
+# an agnos signalfd is always non-blocking.
 
 # AGNOS peer of `tty_open_signalfd`. Blocks the signals in `sigmask` on this
 # thread (sigprocmask#17, SIG_BLOCK) then creates an emulated signalfd
@@ -1095,13 +1094,12 @@ var TTY_SIGMASK_PIPE  = 0x2000;
 # usage the Linux peer's consumers already follow. `sigmask` is an agnos
 # `1<<sig` set (see TTY_SIGMASK_* above), an 8-byte word like the Linux path.
 #
-# ⚠ Under mirshi (the agnos-on-Linux supervisor) this fd receives NOTHING
-# today: mirshi delivers only signals that are pending AND unblocked through
-# a signalfd, and this function — correctly, as on Linux and on the agnos
-# kernel — blocks them first. A signal from the host (a terminal Ctrl-C, a
-# host kill) also bypasses mirshi's agnos signal model and arrives as a real
-# Linux signal with its default action. Both are filed in mirshi's roadmap
-# (2026-10-12, confirmed by run); on the agnos kernel itself the fd works.
+# ⚠ Under mirshi (the agnos-on-Linux supervisor) a signal from the HOST (a
+# terminal Ctrl-C, a host kill) never reaches this fd: it bypasses mirshi's
+# agnos signal model and arrives as a real Linux signal with its default
+# action (measured on mirshi 1.13.1; mirshi's roadmap, 1.15.x). A signal
+# sent with kill#16 does arrive, since mirshi 1.12.2; before that nothing
+# did. On the agnos kernel itself the fd works.
 fn tty_open_signalfd(sigmask) {
     var mask[8];
     store64(&mask, sigmask);
@@ -1146,9 +1144,9 @@ fn tty_open_signalfd(sigmask) {
 # reflects the unblock — 0 on success, exactly -1 if sigprocmask fails.
 # Mirrors the Linux peer above.
 #
-# ⚠ Under mirshi a closed signalfd's slot is not freed (mirshi's documented
-# v1.6.0 slot-leak limit; 8 slots per process), so after 8 open/close cycles
-# every further `tty_open_signalfd` returns -1. The bare agnos kernel frees it.
+# Under mirshi before 1.12.2 a closed signalfd's slot was not freed (8 slots
+# per process), so after 8 open/close cycles every further
+# `tty_open_signalfd` returned -1. The agnos kernel frees it.
 #
 # mirshi already normalizes its own failures to -1, so the explicit clamp
 # below is redundant TODAY. It is written anyway (v1.0.2) so the two peers
@@ -1168,13 +1166,11 @@ fn tty_close_signalfd(fd, sigmask) {
 # consuming it; 0 if nothing is pending; -1 on failure or a negative `fd`.
 # An agnos signalfd is always non-blocking, so this never waits.
 #
-# The kernel's `vfs_read_signalfd` answers a 4-byte signal number and 0
-# when nothing is pending; mirshi answers an 8-byte one, and -1 when
-# nothing is pending (filed in mirshi's roadmap, 2026-10-12). Reading the
-# low 32 bits of a zeroed 8-byte buffer is right for both records. Under
-# mirshi an empty read therefore returns -1, not 0 — and mirshi never
-# delivers a blocked signal through a signalfd at all, so the call cannot
-# yet see anything there.
+# The kernel's `vfs_read_signalfd` answers a 4-byte signal number, and 0
+# when nothing is pending; mirshi does the same since 1.12.2. Before that it
+# answered an 8-byte one, and -1 when nothing was pending, so there an empty
+# read returns -1, not 0. Reading the low 32 bits of a zeroed 8-byte buffer
+# is right for both records.
 fn tty_read_signal(fd) {
     if (fd < 0) { return 0 - 1; }
     var rec[8];

@@ -67,11 +67,14 @@ lacks `cycc_aarch64`.
 
 `tests/agnos.tcyr` runs on the Linux host, where an agnos syscall reaches the
 Linux kernel under another number, so it may only call AGNOS paths that make no
-syscall. The rest of the AGNOS arm runs on a real agnos kernel in QEMU, as a
-release step rather than a CI gate (it needs sibling agnos and gnoboot builds):
+syscall. The rest of the AGNOS arm runs on a real agnos kernel in QEMU
+(`tests/agnos_live.cyr` as `/bin/agnsh`; exit 2 = VOID, nothing measured). The
+CI gate boots the released images that `scripts/agnos-live.sh` pins by SHA-256;
+without `--pinned` the script boots the sibling agnos and gnoboot builds:
 
 ```sh
-bash scripts/agnos-live.sh                           # tests/agnos_live.cyr as /bin/agnsh; exit 2 = VOID, nothing measured
+bash scripts/ci.sh agnos-live                        # the gate: scripts/agnos-live.sh --pinned, emulated
+bash scripts/agnos-live.sh                           # a kernel that is not released yet
 ```
 
 ## Key Principles

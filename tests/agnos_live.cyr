@@ -13,15 +13,23 @@
 #
 # What it cannot reach: the old-kernel answers, which need a kernel older
 # than 1.57.13; the flush itself, which needs typed keys to discard; and the
-# SIGWINCH post, which needs agnos's TTY_SELFTEST geometry knob. agnos's own tty-smoke proves the post goes
-# to a bit-28 signalfd watcher; TTY_SIGMASK_WINCH's value is pinned in
-# tests/agnos.tcyr.
+# console's SIGWINCH post, which needs agnos's TTY_SELFTEST geometry knob.
+# agnos's own tty-smoke proves that post goes to a bit-28 signalfd watcher;
+# TTY_SIGMASK_WINCH's value is pinned in tests/agnos.tcyr.
 
 include "src/main.cyr"
 
 # The console's CM_NOECHO bit, read with console_mode#110's query.
 fn _noecho() {
     return sys_console_mode(0, 0) & CM_NOECHO;
+}
+
+# The process's blocked-signal set, read by blocking nothing.
+fn _sigmask() {
+    var none = 0;
+    var old = 0;
+    sys_sigprocmask(SIG_BLOCK, &none, &old);
+    return old;
 }
 
 fn main() {
@@ -132,6 +140,38 @@ fn main() {
     assert_eq(tty_read_signal(sfd), 2, "the signalfd reads SIGINT (2)");
     assert_eq(tty_read_signal(sfd), 0, "consumed: nothing pending again");
     assert_eq(tty_close_signalfd(sfd, TTY_SIGMASK_EXIT), 0, "tty_close_signalfd");
+
+    # v1.7.1 — the rollback. tty_open_signalfd blocks the mask before it asks
+    # for the signalfd, so a refused signalfd must undo that block, and only
+    # that block: the caller is given no fd to close and cannot undo it. A
+    # process has 32 fds and signalfd#18 needs a free one, so a full table
+    # makes the kernel refuse after the block has landed. SIGHUP is blocked
+    # beforehand, so a rollback that unblocks the whole mask fails here too.
+    test_group("agnos live — a refused signalfd leaves the signal mask as it was");
+    var hup = 1 << 1;
+    assert_eq(sys_sigprocmask(SIG_BLOCK, &hup, 0), 0, "SIGHUP blocked by hand first");
+    assert_eq(_sigmask(), hup, "the mask is SIGHUP alone");
+    var fill: i64[32];
+    var nfill = 0;
+    while (nfill < 32) {
+        var x = file_open("/bin/agnsh", 0, 0);
+        if (x < 0) { break; }
+        fill[nfill] = x;
+        nfill = nfill + 1;
+    }
+    assert(nfill > 0 && nfill < 32, "filled the fd table: the kernel refused an open");
+    assert_eq(tty_open_signalfd(TTY_SIGMASK_EXIT), 0 - 1, "tty_open_signalfd with no fd left is -1");
+    assert_eq(_sigmask(), hup, "INT and TERM are unblocked again; SIGHUP stays blocked");
+    while (nfill > 0) {
+        nfill = nfill - 1;
+        file_close(fill[nfill]);
+    }
+    # The same call with room answers an fd, so the -1 above was the table.
+    var sfd2 = tty_open_signalfd(TTY_SIGMASK_EXIT);
+    assert(sfd2 >= 0, "with room again it gives an fd");
+    assert_eq(_sigmask(), TTY_SIGMASK_EXIT, "and the whole EXIT mask is blocked");
+    assert_eq(tty_close_signalfd(sfd2, TTY_SIGMASK_EXIT), 0, "tty_close_signalfd");
+    assert_eq(_sigmask(), 0, "nothing is left blocked");
 
     file_close(f);
     file_close(prd);

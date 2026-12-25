@@ -1,6 +1,10 @@
 #!/bin/sh
 # agnos-live.sh — darshana's AGNOS arm on a real agnos kernel, in QEMU (v1.5.0).
 #
+#   sh scripts/agnos-live.sh             the sibling checkouts' own builds
+#   sh scripts/agnos-live.sh --pinned    the published agnos and gnoboot named
+#                                        below: what CI runs (v1.7.1)
+#
 # tests/agnos.tcyr runs on the Linux host, where an agnos syscall reaches
 # the Linux kernel under another number, so it can test only the AGNOS
 # paths that make no call. This runs tests/agnos_live.cyr on agnos itself:
@@ -10,17 +14,23 @@
 # console's output to COM1). The image recipe is agnos's own harness
 # recipe (agnos scripts/harness/tty-test.py).
 #
-# Not a CI gate: it needs an agnos kernel build, which a runner does not
-# have. It is a release step, like the Raspberry Pi run (state.md).
+# Two uses. `--pinned` is the CI gate (`scripts/ci.sh agnos-live`): it boots
+# the released kernel and boot loader the PIN_* lines name, downloaded once
+# into build/agnos-pins/ and checked against their SHA-256 on every run, so a
+# runner and a laptop boot the same bytes. Without it the script boots the
+# sibling checkouts' builds, which is how a kernel that is not released yet
+# is tried. (Through 1.7.0 there was no gate, only the second use, because a
+# runner had no kernel to boot.)
 #
-# Inputs, read and never modified:
+# Inputs without --pinned, read and never modified:
 #   AGNOS_KERNEL  default ${SIBLINGS_ROOT:-..}/agnos/build/agnos (>= 1.57.13)
 #   GNOBOOT_EFI   default ${SIBLINGS_ROOT:-..}/gnoboot/build/BOOTX64.EFI
 #   OVMF          the edk2 / OVMF firmware the distribution installs
 # Env: LIVE_TIMEOUT seconds to wait for one boot (default 120);
 #      LIVE_TRIES boots before giving up as VOID (default 4);
 #      SMOKE_KVM=0 to use TCG even when /dev/kvm is writable.
-# Writes only build/agnos-live/ (the image, the binary, serial.log).
+# Writes only build/agnos-live/ (the image, the binary, serial.log) and, with
+# --pinned, build/agnos-pins/ (the two downloads).
 # Exit: 0 every check passed · 1 a check failed · 2 VOID (an input is
 # missing, or the boot never reached the suite: nothing was measured).
 
@@ -31,16 +41,48 @@ KERNEL="${AGNOS_KERNEL:-$SIB/agnos/build/agnos}"
 EFI="${GNOBOOT_EFI:-$SIB/gnoboot/build/BOOTX64.EFI}"
 TIMEOUT="${LIVE_TIMEOUT:-120}"
 MIN_AGNOS="1.57.13"
+# The releases --pinned boots. To move one, change its version and take the
+# SHA-256 from that release's SHA256SUMS, in the same change.
+PIN_AGNOS="1.58.2"
+PIN_AGNOS_SHA256="221512ca6b557c13305c8a2c6f1ae2265c0825b6777e19c582152c87989a5404"
+PIN_GNOBOOT="0.10.0"
+PIN_GNOBOOT_SHA256="a980909496068be7e0b54d43d92d6964621ee41a91da6598ea5880eac0f68ca6"
 # The suite's assertion total, pinned like scripts/ci.sh's: a count that
 # moves by itself is a check that stopped running.
-EXPECT_LIVE=62
+EXPECT_LIVE=71
 
 void() { echo "agnos-live: VOID — $1 (nothing was measured)" >&2; exit 2; }
 fail() { echo "agnos-live: FAIL — $1" >&2; exit 1; }
 
-[ -f "$KERNEL" ] || void "no agnos kernel at $KERNEL (set AGNOS_KERNEL)"
-[ -f "$EFI" ] || void "no gnoboot at $EFI (set GNOBOOT_EFI)"
-for t in cyrius qemu-system-x86_64 parted sgdisk mformat mmd mcopy mkfs.ext2 strings; do
+# fetch <file> <sha256> <url>: leave <file> holding exactly those bytes. A
+# copy already there is hashed again, never trusted; a download lands under
+# another name until its hash is right.
+fetch() {
+    [ -f "$1" ] && printf '%s  %s\n' "$2" "$1" | sha256sum -c --status && return 0
+    command -v curl >/dev/null 2>&1 || void "curl is not installed"
+    curl -sSfL --retry 3 --max-time 120 -o "$1.part" "$3" || void "cannot download $3"
+    printf '%s  %s\n' "$2" "$1.part" | sha256sum -c --status \
+        || { rm -f "$1.part"; void "$3 does not have the pinned SHA-256"; }
+    mv "$1.part" "$1"
+}
+
+case "${1:-}" in
+    "") ;;
+    --pinned)
+        PINS="$ROOT/build/agnos-pins"
+        GH="https://github.com/MacCracken"
+        KERNEL="$PINS/agnos-$PIN_AGNOS"
+        EFI="$PINS/gnoboot-$PIN_GNOBOOT.efi"
+        mkdir -p "$PINS"
+        fetch "$KERNEL" "$PIN_AGNOS_SHA256" "$GH/agnos/releases/download/$PIN_AGNOS/agnos-x86_64"
+        fetch "$EFI" "$PIN_GNOBOOT_SHA256" "$GH/gnoboot/releases/download/$PIN_GNOBOOT/BOOTX64.EFI"
+        ;;
+    *) echo "usage: sh scripts/agnos-live.sh [--pinned]" >&2; exit 1 ;;
+esac
+
+[ -f "$KERNEL" ] || void "no agnos kernel at $KERNEL (set AGNOS_KERNEL, or use --pinned)"
+[ -f "$EFI" ] || void "no gnoboot at $EFI (set GNOBOOT_EFI, or use --pinned)"
+for t in cyrius qemu-system-x86_64 parted mformat mmd mcopy mkfs.ext2 strings; do
     command -v "$t" >/dev/null 2>&1 || void "$t is not installed"
 done
 OVMF_CODE=""; OVMF_VARS=""
@@ -68,11 +110,14 @@ cyrius build --agnos "$ROOT/tests/agnos_live.cyr" "$WORK/seed/bin/agnsh" > "$WOR
 grep -qiE '[1-9][0-9]* warnings?' "$WORK/build.log" && fail "the --agnos build warned (see $WORK/build.log)"
 
 # ESP 1-33 MiB (gnoboot + kernel), ext2 33-100 MiB seeded with the suite.
+# parted gives the ext2 partition the Linux-filesystem type GUID (sgdisk's
+# 8300) by itself. Through 1.7.0 an `sgdisk -t 2:8300` set it again, and
+# sgdisk ends in a machine-wide sync(2), which waits on every filesystem the
+# host has mounted: one stuck elsewhere hung this script (1.7.1).
 IMG="$WORK/live.img"
 run() { "$@" > /dev/null 2>> "$WORK/image.log" || fail "image step failed: $* (see $WORK/image.log)"; }
 run dd if=/dev/zero of="$IMG" bs=1M count=128 status=none
 run parted -s "$IMG" mklabel gpt mkpart ESP fat32 1MiB 33MiB set 1 esp on mkpart agnos-fs ext2 33MiB 100MiB
-run sgdisk -t 2:8300 "$IMG"
 run mformat -i "$IMG@@1048576" -F
 run mmd -i "$IMG@@1048576" ::EFI ::EFI/BOOT ::boot
 run mcopy -i "$IMG@@1048576" "$EFI" ::EFI/BOOT/BOOTX64.EFI

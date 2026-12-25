@@ -60,7 +60,7 @@ jobs:
       # Every gate below is a function in scripts/ci.sh (v1.1.4), so a local
       # `bash scripts/ci.sh <gate>` — or `all` — runs literally what CI runs.
       # Each gate's rationale lives beside its code there. Only environment
-      # setup (the toolchain install above, the qemu apt-get below) is YAML.
+      # setup (the toolchain install above, the qemu apt-gets below) is YAML.
 
       - name: Verify toolchain layout
         run: bash scripts/ci.sh toolchain
@@ -88,6 +88,17 @@ jobs:
 
       - name: Cross-build + test the AGNOS arm
         run: bash scripts/ci.sh agnos
+
+      - name: Install QEMU, OVMF and the image tools (for the live AGNOS suite)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-system-x86 ovmf parted mtools e2fsprogs binutils curl
+
+      - name: Test the AGNOS arm on a real agnos kernel (QEMU)
+        # Boots the released agnos and gnoboot that scripts/agnos-live.sh pins
+        # by SHA-256. Emulated, so it needs no /dev/kvm.
+        run: bash scripts/ci.sh agnos-live
 
       - name: Install qemu-user (for the aarch64 arm)
         run: |

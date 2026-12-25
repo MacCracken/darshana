@@ -4,6 +4,84 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.7.1] — 2026-12-24
+
+A patch: **no code a consumer compiles changed.** darshana moves to cyrius
+6.7.24, and the two items open on the roadmap close: the AGNOS
+`tty_open_signalfd` rollback has a test that fails without it, and the live
+AGNOS suite is a CI gate. In `src/` only comments moved. A consumer that calls
+the modes, winsize and signalfd functions builds to the same bytes from the
+1.7.0 and 1.7.1 bundles, on x86_64, aarch64 and agnos, under every toolchain
+that builds it. All 20 digests are unchanged. The floor is unchanged, measured
+again: Linux builds fail under cyrius 6.7.1 and build under 6.7.2, 6.7.10,
+6.7.11, 6.7.18 and 6.7.24; AGNOS builds fail under 6.7.10 and build under
+6.7.11, 6.7.18 and 6.7.24.
+
+### Changed
+
+- **Toolchain 6.7.18 → 6.7.24**, and `lib/` rebuilt from it: 23 → 25 modules
+  (`alloc_scope` and `mmap` are new includes of the stdlib's `alloc` and `io`),
+  each byte-identical to the pinned snapshot. `[deps].stdlib` and the bundle's
+  two leaves (`syscalls`, `io`) are the same.
+
+### Added — CI
+
+- **Gate `agnos-live`** (16 gates now): `tests/agnos_live.cyr` on a real agnos
+  kernel in QEMU. `scripts/agnos-live.sh --pinned` downloads the released agnos
+  1.58.2 and gnoboot 0.10.0 once into `build/agnos-pins/`, and checks both
+  against the SHA-256 it pins on every run. A missing tool, a failed download
+  or a boot that never reaches the suite is VOID and fails the gate. It is
+  emulated by default, here and in CI, so it needs no `/dev/kvm`, and takes 14
+  to 29 s on the development machine. `ci.yml` installs the packages it needs.
+  `scripts/ci.sh all` therefore needs QEMU, OVMF, parted and mtools now, and
+  the network the first time.
+- `scripts/agnos-live.sh` without `--pinned` still boots the sibling
+  checkouts' builds, for a kernel that is not released yet.
+
+### Fixed — tooling
+
+- **`scripts/agnos-live.sh` could hang before QEMU started.** It ran
+  `sgdisk -t 2:8300`, and sgdisk ends in a machine-wide `sync(2)`, which waits
+  on every filesystem the host has mounted; one stuck elsewhere stopped the
+  script for good. The step was redundant, since parted already gives the
+  ext2 partition that type GUID, so it is gone, and sgdisk is no longer
+  needed.
+
+### Tests
+
+- `tests/agnos_live.cyr` 62 → **71**: the rollback. SIGHUP is blocked by hand,
+  the process's 32-entry fd table is filled so the kernel refuses signalfd#18
+  after the block has landed, and `tty_open_signalfd(TTY_SIGMASK_EXIT)` must
+  answer -1 and leave SIGHUP alone blocked. With the table emptied the same
+  call gives an fd and blocks the whole mask. The roadmap had this waiting on
+  mirshi; the kernel needed no change.
+- **Two planted defects, each caught by that suite alone**: no rollback at all
+  (HUP, INT and TERM stay blocked), and one that unblocks the whole mask
+  (SIGHUP is lost).
+- Its total is pinned in `scripts/agnos-live.sh` (`EXPECT_LIVE`). The other
+  suites' totals are unchanged.
+- All 16 gates pass, with the suites on x86_64, under qemu-aarch64 and under
+  `CYRIUS_DCE=1`. The new gate also passes in an `ubuntu:26.04` container with
+  the packages `ci.yml` installs, `dash` as `/bin/sh` and no `/dev/kvm`; it has
+  not run on a GitHub runner yet.
+- On a Raspberry Pi 4 the unit suite passes 450 (sized TTY), pty 139 and
+  identity 33, with all 20 digests identical to x86_64's.
+
+### Changed — documentation
+
+- `src/termios.cyr`'s mirshi notes matched mirshi 1.11.3. Since 1.12.1 it has
+  `console_mode#110` and `fd_kind#111`, and since 1.12.2 its signalfd delivers
+  blocked signals, answers the kernel's 4-byte record and 0 when empty, and
+  frees its slot on close. Each was run against mirshi 1.13.1. What is left is
+  that a signal from the host (a terminal Ctrl-C, a host `kill`) still ends the
+  program instead of reaching the fd, which was run too.
+- The upgrade guide gains a 1.7.1 note and marks its mirshi rows with the
+  versions they hold for. The bump examples name 1.7.1.
+- The roadmap loses both patch items and gains one AGNOS arm that agnos
+  1.57.17 made possible: the size of a terminal emulator's window.
+- `state.md` is refreshed, consumers included: seven of the nine are on 1.7.0.
+- `CLAUDE.md`, the README and ADR 0007 say the live suite is a CI gate.
+
 ## [1.7.0] — 2026-10-30
 
 A minor: **one function added, and nothing already shipped changed.**

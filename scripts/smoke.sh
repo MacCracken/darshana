@@ -189,7 +189,7 @@ pass "every ADR 0003 frozen name is still in dist (29 fns, 37 constants, $(echo 
 #   tty_open_signalfd   added    8
 #   tty_close_signalfd  mask     8
 #   tty_read_signal     info   128   struct signalfd_siginfo (Linux)
-#   tty_read_signal     rec      8   agnos record: 4 B kernel, 8 B mirshi
+#   tty_read_signal     rec      8   agnos record: 4 B, 8 B from mirshi < 1.12.2
 # ============================================================
 echo "[smoke] stack-buffer budgets"
 stack_budgets="_ansi_rgb_write:buf:19 tty_sgr:buf:6 tty_move:buf:14 tty_scroll_region:buf:14 _cursor_rel:buf:22 _tty_set_mode:work:60 tty_sgr_list:buf:66 tty_title:buf:261 tty_clipboard_set:chunk:64 tty_winsize:ws:8 tty_winsize_px:ws:8 tty_isatty:ws:8 tty_open_signalfd:mask:8 tty_open_signalfd:prev:8 tty_open_signalfd:added:8 tty_close_signalfd:mask:8 tty_read_signal:info:128 tty_read_signal:rec:8"

@@ -14,7 +14,7 @@
 # audit (v1.0.2): one implementation, two callers.
 #
 # What stays in the YAML is environment setup that is not a gate: the
-# toolchain install and the apt-get of qemu-user-static.
+# toolchain install and the apt-gets of qemu and the image tools.
 #
 # Under GitHub Actions ($GITHUB_ACTIONS set) warnings and errors are
 # emitted as workflow annotations; locally they print plainly.
@@ -256,6 +256,20 @@ gate_agnos() {
     run_suite "tests/agnos.tcyr (--agnos)" "$EXPECT_AGNOS" ./build/agnos-tests
 }
 
+# ---- agnos-live ----------------------------------------------------------
+# v1.7.1. The AGNOS arm on a real agnos kernel in QEMU: the released kernel
+# and boot loader scripts/agnos-live.sh pins by SHA-256. The agnos gate above
+# can only run the paths that make no syscall; this one runs the rest, and it
+# is the only gate that fails when tty_open_signalfd's rollback is dropped.
+#
+# Emulated (TCG) by default, here and in CI, so the verdict does not depend on
+# a host's /dev/kvm; SMOKE_KVM=1 uses it. A VOID run (exit 2: a missing tool,
+# a failed download, a boot that never reached the suite) measured nothing, so
+# it fails the gate like any other non-zero exit.
+gate_agnos_live() {
+    SMOKE_KVM="${SMOKE_KVM:-0}" sh scripts/agnos-live.sh --pinned
+}
+
 # ---- aarch64 -------------------------------------------------------------
 # v1.1.0 / v1.1.1. The x86_64-linux release tarball ships bin/cycc_aarch64,
 # and qemu-user runs the emitted ELFs, passing syscalls to the host kernel —
@@ -413,7 +427,7 @@ gate_docs() {
 # ---- driver --------------------------------------------------------------
 # Order matches CI: the build-and-test job's steps, then the security and
 # docs jobs (which CI runs in parallel).
-ALL_GATES="toolchain deps smoke-binary lint unit pty identity examples agnos aarch64 project-smoke distlib-drift dce security docs"
+ALL_GATES="toolchain deps smoke-binary lint unit pty identity examples agnos agnos-live aarch64 project-smoke distlib-drift dce security docs"
 
 run_gate() {
     local fn="gate_${1//-/_}"

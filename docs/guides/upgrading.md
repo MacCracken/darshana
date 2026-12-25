@@ -19,7 +19,7 @@ Move the tag in your manifest and re-resolve:
 ```
 [deps.darshana]
 git     = "https://github.com/MacCracken/darshana.git"
-tag     = "1.7.0"
+tag     = "1.7.1"
 modules = ["dist/darshana.cyr"]
 ```
 
@@ -30,6 +30,19 @@ cyrius deps
 then rebuild and run your own suite. A consumer that resolves darshana by
 `path` reads the working tree, not the tag, so it picks up the bundle as soon as
 the tree changes; one that vendors `dist/darshana.cyr` by copy re-copies it.
+
+## 1.7.1
+
+**No code change, no behavior change, and no toolchain move required.** 1.7.1
+moves darshana's own toolchain to cyrius 6.7.24 and adds tests. Only comments
+and the `# Version:` line differ in the bundle, so a build on it is
+byte-identical to one on 1.7.0. The floor is the same: cyrius 6.7.2 on Linux,
+6.7.11 for an AGNOS build.
+
+If you run your AGNOS build under mirshi, mirshi 1.12.2 or later now answers
+darshana's calls as the agnos kernel does, signalfds included. One difference
+is left: a signal from the host (a terminal Ctrl-C, a host `kill`) ends the
+program instead of reaching its signalfd, so your teardown does not run.
 
 ## 1.7.0
 
@@ -77,7 +90,7 @@ byte darshana already gave is unchanged. The floor is unchanged too: cyrius
 |---|---|---|
 | Linux | 1, always | `fd` is a terminal |
 | agnos ≥ 1.57.13 | 1 | `fd` is the console or a terminal emulator's channel |
-| agnos < 1.57.13, mirshi 1.11.3 | 0 | only that the console is up: `fd` may be a file or a pipe |
+| agnos < 1.57.13, mirshi < 1.12.1 | 0 | only that the console is up: `fd` may be a file or a pipe |
 
 What you can drop: an AGNOS workaround that keeps colour or other escapes off
 because `tty_isatty` could not say what `fd` was, or a `sys_fd_kind` call of
@@ -97,7 +110,7 @@ What stays:
 - The probe says nothing about `tty_winsize`. On AGNOS that reports the
   console's grid whatever `fd` is, so inside a terminal emulator (puka) it is
   the console's size, not the window's.
-- Under mirshi 1.11.3 the first of `tty_isatty` and `tty_isatty_is_per_fd` to
+- Under mirshi before 1.12.1 the first of `tty_isatty` and `tty_isatty_is_per_fd` to
   run prints the one `mirshi: ENOSYS agnos#110 -> -1` line, as in 1.5.0. They
   share one probe, so asking both prints no second line.
 
@@ -128,8 +141,8 @@ What stays:
   to reach it.
 - `tty_echo_off` takes the same single slot as on Linux: another fd while it
   is held is refused, even another fd on the console.
-- On a kernel older than 1.57.13, and under mirshi until it learns the two
-  calls, every call gives its 1.4.0 answer. mirshi 1.11.3 prints one
+- On a kernel older than 1.57.13, and under mirshi before 1.12.1, every call
+  gives its 1.4.0 answer. Such a mirshi prints one
   `mirshi: ENOSYS agnos#110 -> -1` line per process, when darshana first asks.
 - An `fd` outside [0, 0x7FFFFFFF] is refused before any call, so on an old
   kernel `tty_isatty` of such an fd is now 0.
@@ -242,9 +255,9 @@ On **AGNOS**, two things you might otherwise discover the hard way:
 - **A `TTY_SIGMASK_WINCH` signalfd never fires.** The agnos kernel does not
   raise SIGWINCH, though a live modeset can change the console grid. Poll
   `tty_winsize` (or `tty_winsize_or`) instead. Filed with agnos.
-- **Under mirshi, a darshana signalfd receives nothing.** mirshi delivers only
-  unblocked signals through a signalfd, and the fd blocks the signals it
-  watches. The same binary on the agnos kernel is unaffected. Filed with mirshi.
+- **Under mirshi before 1.12.2, a darshana signalfd receives nothing.** That
+  mirshi delivers only unblocked signals through a signalfd, and the fd blocks
+  the signals it watches. The same binary on the agnos kernel is unaffected.
 
 ## 1.1.4
 

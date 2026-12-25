@@ -83,7 +83,9 @@ are `getppid` and `getpgrp`. So `tests/agnos_live.cyr` runs on agnos itself:
 gnoboot, boots that in QEMU with agnos's own image recipe, and scores the
 suite's 57 assertions from the serial log. It mints a #97 channel pair, so the
 channel answers run too. It needs an agnos kernel build, so
-it is a release step, like the Raspberry Pi run, and not a CI gate.
+it is a release step, like the Raspberry Pi run, and not a CI gate. (Since
+1.7.1 it is one: agnos and gnoboot publish their images, and
+`scripts/agnos-live.sh --pinned` boots them.)
 
 ## Consequences
 
