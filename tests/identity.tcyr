@@ -293,31 +293,31 @@ fn _id_clean(p, n, mode, keep) {
             if (((keep >> c) & 1) == 0) { return 0; }
             i = i + 1;
         } else { if (c == 0x7F) { return 0; }
-        else { if (c < 0x80) { i = i + 1; }
-        else { if (mode == 1) {
-            if (c < 0xA0) { return 0; }
-            i = i + 1;
-        } else {
-            var need = 0;
-            var cp = 0;
-            if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
-            if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
-            if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
-            if (need == 0) { return 0; }
-            if (i + need >= n) { return 0; }                              # truncated
-            var k = 1;
-            while (k <= need) {
-                var b = load8(p + i + k);
-                if ((b & 0xC0) != 0x80) { return 0; }
-                cp = (cp << 6) | (b & 0x3F);
-                k = k + 1;
-            }
-            if (need == 1 && cp < 0xA0) { return 0; }                     # overlong, or C1
-            if (need == 2 && cp < 0x800) { return 0; }                    # overlong
-            if (need == 2 && cp >= 0xD800 && cp <= 0xDFFF) { return 0; }  # surrogate
-            if (need == 3 && (cp < 0x10000 || cp > 0x10FFFF)) { return 0; }
-            i = i + need + 1;
-        } } } }
+            else { if (c < 0x80) { i = i + 1; }
+                else { if (mode == 1) {
+                        if (c < 0xA0) { return 0; }
+                        i = i + 1;
+                    } else {
+                        var need = 0;
+                        var cp = 0;
+                        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+                        if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+                        if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+                        if (need == 0) { return 0; }
+                        if (i + need >= n) { return 0; }                              # truncated
+                        var k = 1;
+                        while (k <= need) {
+                            var b = load8(p + i + k);
+                            if ((b & 0xC0) != 0x80) { return 0; }
+                            cp = (cp << 6) | (b & 0x3F);
+                            k = k + 1;
+                        }
+                        if (need == 1 && cp < 0xA0) { return 0; }                     # overlong, or C1
+                        if (need == 2 && cp < 0x800) { return 0; }                    # overlong
+                        if (need == 2 && cp >= 0xD800 && cp <= 0xDFFF) { return 0; }  # surrogate
+                        if (need == 3 && (cp < 0x10000 || cp > 0x10FFFF)) { return 0; }
+                        i = i + need + 1;
+                    } } } }
     }
     return 1;
 }
@@ -912,13 +912,13 @@ fn _id_rel_group() {
 # held tail at all. Inputs: every string of 1-5 bytes over ten bytes that
 # matter (ESC '[' '1' ';' ':' 'm' '?' 'J' '/' 'x'), every parameter-run
 # length from 0 to 140 around the 128-byte bound, and 3000 random strings
-# of up to 300 bytes. Each is stripped whole inside the 1 KiB guard region,
-# and in three chunks at every pair of cut points (one random pair for the
-# longer strings), carrying the held tail, which must give the whole
-# result. The fold takes every tty_sgr_len answer and, for every whole
-# strip, the kept count, the held count and each kept byte. This group
-# runs after every earlier one and draws on its own generator, so it moves
-# no digest frozen before it.
+# of up to 300 bytes. Each is stripped inside the 1 KiB guard region, whole
+# and as an unfinished chunk (`final` 0, v1.8.1), and in three chunks at every
+# pair of cut points (one random pair for the longer strings), carrying the
+# held tail, which must give the whole result. The fold takes every
+# tty_sgr_len answer and, for every whole strip, the kept count, the held
+# count and each kept byte. This group runs after every earlier one and draws
+# on its own generator, so it moves no digest frozen before it.
 
 var _id_sl_bad = 0;       # tty_sgr_len disagreeing with _id_ref_len
 var _id_ss_bad = 0;       # a whole strip disagreeing with _id_ref_strip
@@ -1008,9 +1008,34 @@ fn _id_sx_chunks(n, c1, c2, rn) {
     return 1;
 }
 
+# Strip _id_sx_in[0, n) with `final` = fin in the guard region: returns the
+# bytes kept, the held count through `hv`, and counts a byte changed outside
+# [0, n) in _id_sg_bad. The region holds a pattern here (v1.8.1), not 0xAA: a
+# store that runs past the end copies the bytes beside it, and 0xAA copied
+# onto 0xAA looks untouched.
+var _id_sx_pat[1024];
+
+fn _id_sx_strip(n, fin, hv) {
+    var i = 0;
+    while (i < 1024) { store64(&_id_big + i, load64(&_id_sx_pat + i)); i = i + 8; }
+    i = 0;
+    while (i < n) { store8(&_id_big + ID_BBASE + i, load8(&_id_sx_in + i)); i = i + 1; }
+    store64(hv, 0 - 7);
+    var kept = tty_sgr_strip_buf(&_id_big + ID_BBASE, n, fin, hv);
+    var diff = 0;
+    i = 0;
+    while (i < ID_BBASE) { diff = diff | (load64(&_id_big + i) ^ load64(&_id_sx_pat + i)); i = i + 8; }
+    i = ID_BBASE + n;
+    while ((i & 7) != 0) { diff = diff | (load8(&_id_big + i) ^ load8(&_id_sx_pat + i)); i = i + 1; }
+    while (i < 1024) { diff = diff | (load64(&_id_big + i) ^ load64(&_id_sx_pat + i)); i = i + 8; }
+    if (diff != 0) { _id_sg_bad = _id_sg_bad + 1; }
+    return kept;
+}
+
 # Every check on one input of n bytes in _id_sx_in. `all_cuts` 1 tries
 # every pair of cut points; 0 tries one random pair. Returns the digest.
 fn _id_sx_one(h, n, all_cuts) {
+    var open = 0;                         # bytes of an SGR still open at the end
     var s = 0;
     while (s <= n) {
         var mi = 0;
@@ -1020,18 +1045,26 @@ fn _id_sx_one(h, n, all_cuts) {
             var got = tty_sgr_len(&_id_sx_in, s, n, max);
             if (got != _id_ref_len(&_id_sx_in, s, n, max)) { _id_sl_bad = _id_sl_bad + 1; }
             h = _id_mix(h, got);
+            if (max == 128 && got < 0) { open = n - s; }
             mi = mi + 1;
         }
         s = s + 1;
     }
     var rn = _id_ref_strip(&_id_sx_in, n, &_id_sx_ref);
-    _id_bpoison();
-    var k = 0;
-    while (k < n) { store8(&_id_big + ID_BBASE + k, load8(&_id_sx_in + k)); k = k + 1; }
     var hv[8];
-    store64(&hv, 0 - 7);
-    var kept = tty_sgr_strip_buf(&_id_big + ID_BBASE, n, 1, &hv);
-    if (_id_bguard_ok(ID_BBASE, ID_BBASE + n) == 0 || load64(&hv) != 0) { _id_sg_bad = _id_sg_bad + 1; }
+    var k = 0;
+    # As a chunk: the same bytes, the open SGR last and counted as held. Not
+    # folded, since the digest is older than this check.
+    var kept = _id_sx_strip(n, 0, &hv);
+    if (load64(&hv) != open || kept + open != rn) { _id_ss_bad = _id_ss_bad + 1; }
+    else {
+        while (k < rn) {
+            if (load8(&_id_big + ID_BBASE + k) != load8(&_id_sx_ref + k)) { _id_ss_bad = _id_ss_bad + 1; k = rn; }
+            k = k + 1;
+        }
+    }
+    kept = _id_sx_strip(n, 1, &hv);
+    if (load64(&hv) != 0) { _id_sg_bad = _id_sg_bad + 1; }
     h = _id_mix(h, kept);
     h = _id_mix(h, load64(&hv));
     if (kept != rn) { _id_ss_bad = _id_ss_bad + 1; }
@@ -1084,6 +1117,8 @@ fn _id_sgr_scan_group() {
     store8(&_id_sx_alpha + 3, 59); store8(&_id_sx_alpha + 4, 58); store8(&_id_sx_alpha + 5, 109);
     store8(&_id_sx_alpha + 6, 63); store8(&_id_sx_alpha + 7, 74); store8(&_id_sx_alpha + 8, 47);
     store8(&_id_sx_alpha + 9, 120);
+    var pi = 0;
+    while (pi < 1024) { store8(&_id_sx_pat + pi, pi * 7 + (pi >> 8)); pi = pi + 1; }   # neighbours differ
     # Every string of 1-5 bytes over the alphabet: digits of `code`, base 10.
     var n = 1;
     var span = 10;

@@ -7,25 +7,29 @@
 
 ## Version
 
-**1.8.0** (2026-12-24). Stable; the API has been frozen since v1.0.0
-([ADR 0003](../adr/0003-v1-api-freeze.md)). 1.8.0 makes the AGNOS `tty_winsize`
+**1.8.1** (2026-12-24). Stable; the API has been frozen since v1.0.0
+([ADR 0003](../adr/0003-v1-api-freeze.md)). 1.8.1 is a hardening pass
+([audit](../audit/2026-12-24-audit.md)): six places where the code did less than
+its docstring said, tests and gates that could not fail, faster scanning of plain
+text, and one copy of the signalfd functions. It adds no symbol and moves no
+emitted byte, except that `tty_title` sends the Linux console nothing
+([ADR 0011](../adr/0011-no-title-on-the-linux-console.md)). 1.8.0 made the AGNOS `tty_winsize`
 and `tty_winsize_px` answer with a terminal emulator window's own size
-([ADR 0010](../adr/0010-agnos-window-size.md)); it adds no symbol and leaves
-Linux untouched. 1.7.1 moved to cyrius 6.7.24 and made the live AGNOS suite a CI
+([ADR 0010](../adr/0010-agnos-window-size.md)). 1.7.1 moved to cyrius 6.7.24 and made the live AGNOS suite a CI
 gate, 1.7.0 added `tty_winsize_px`
 ([ADR 0009](../adr/0009-winsize-pixels.md), for kii's Sixel lane), 1.6.0
 `tty_isatty_is_per_fd()` ([ADR 0008](../adr/0008-isatty-scope-probe.md), for
 darshini), 1.5.0 the real AGNOS arms of `tty_echo_off`, `tty_flush_input` and
 `tty_isatty` ([ADR 0007](../adr/0007-agnos-console-mode-and-fd-kind.md)), and
-1.4.0 the SGR scanner. Nothing is open on the roadmap; two AGNOS items wait on
-the agnos kernel.
+1.4.0 the SGR scanner. On the roadmap, one CI item waits on an owner decision and
+two AGNOS items wait on the agnos kernel.
 
 ## Toolchain
 
 | | |
 |---|---|
 | Pin | cyrius **6.7.24** (`cyrius.cyml [package].cyrius`, the latest release; CI installs from it) |
-| Bundle floor | Linux: cyrius **≥ 6.7.2**, because the bundle uses `const`. AGNOS: **≥ 6.7.22** since 1.8.0, for the stdlib's `sys_chan_winsz` / `sys_chan_winsz_px` (6.7.11 from 1.5.0 to 1.7.1). Measured for 1.8.0 with a consumer that includes the bundle and calls the modes, winsize and signalfd functions: Linux (x86_64 and aarch64) fails under 6.7.1 and builds under 6.7.2, 6.7.11, 6.7.21, 6.7.22 and 6.7.24; AGNOS fails under 6.7.11 and 6.7.21 (`undefined function 'sys_chan_winsz'`) and builds under 6.7.22 and 6.7.24 |
+| Bundle floor | Linux: cyrius **≥ 6.7.2**, because the bundle uses `const`. AGNOS: **≥ 6.7.22** since 1.8.0, for the stdlib's `sys_chan_winsz` / `sys_chan_winsz_px` (6.7.11 from 1.5.0 to 1.7.1). 1.8.1 uses nothing newer. Measured for 1.8.0 with a consumer that includes the bundle and calls the modes, winsize and signalfd functions: Linux (x86_64 and aarch64) fails under 6.7.1 and builds under 6.7.2, 6.7.11, 6.7.21, 6.7.22 and 6.7.24; AGNOS fails under 6.7.11 and 6.7.21 (`undefined function 'sys_chan_winsz'`) and builds under 6.7.22 and 6.7.24 |
 | `lib/` | 25 modules, 937,911 bytes, each byte-identical to the pinned snapshot. It is output: rebuild with `rm -rf lib/ && cyrius deps` |
 | `cyrius.lock` | committed; `cyrius deps --verify` checks it. A vendored file outside the declared footprint is named by `cyrius deps` and kept (cyrius 6.7.12); `rm lib/<file> && cyrius deps` drops it and its lock row (6.7.13) |
 | aarch64 | `cyrius build --aarch64` / `cyrius test --aarch64` work on a stock install, which ships `cycc_aarch64`. Run under `qemu-aarch64`, or on real hardware with `ssh pi` (Raspberry Pi 4, Linux 7.0) |
@@ -45,16 +49,17 @@ ADR 0003's tables.
 
 | Module | Lines | Concern |
 |---|---:|---|
-| `src/termios.cyr` | 1,250 | the bundle's front matter: naming, the five return buckets, the module map. Termios modes — `tty_raw`, `tty_raw_nonblock`, `tty_echo_off` — sharing one save slot, plus `tty_cooked` / `tty_forget`; `tty_flush_input`; `tty_winsize` / `_or` / `_px` (ADR 0009, ADR 0010); `tty_isatty` and `tty_isatty_is_per_fd` (ADR 0008); the signalfd trio; `TIO_*` / `TTY_SIGMASK_*` |
-| `src/ansi.cyr` | 811 | alt screen, clear, cursor visibility and save/restore, SGR (16 / 256 / truecolor; `TTY_FG_*` / `TTY_BG_*` / `TTY_SGR_*`; `tty_sgr_list`), mouse and paste modes, OSC title and clipboard; reading SGR in text, `tty_sgr_len` / `tty_sgr_strip_buf` (ADR 0006). The scanner is pure |
+| `src/termios.cyr` | 1,333 | the bundle's front matter: naming, the five return buckets, the module map. Termios modes — `tty_raw`, `tty_raw_nonblock`, `tty_echo_off` — sharing one save slot, plus `tty_cooked` / `tty_forget`; `tty_flush_input`; `tty_winsize` / `_or` / `_px` (ADR 0009, ADR 0010); `tty_isatty` and `tty_isatty_is_per_fd` (ADR 0008); the signalfd trio (`tty_open_signalfd` and `tty_close_signalfd` one copy for both platforms since 1.8.1); `TIO_*` / `TTY_SIGMASK_*` |
+| `src/ansi.cyr` | 863 | alt screen, clear, cursor visibility and save/restore, SGR (16 / 256 / truecolor; `TTY_FG_*` / `TTY_BG_*` / `TTY_SGR_*`; `tty_sgr_list`), mouse and paste modes, OSC title (none to a Linux virtual console, ADR 0011) and clipboard; reading SGR in text, `tty_sgr_len` / `tty_sgr_strip_buf` (ADR 0006). The scanner is pure |
 | `src/cursor.cyr` | 182 | `tty_dec_buf`, `tty_move` / `_buf`, `tty_cursor_up` / `_down`, scroll region |
-| `src/sanitize.cyr` | 179 | `tty_sanitize_buf`, `tty_has_ctl` (ADR 0004). Pure |
-| `src/main.cyr` | 28 | in-tree entry that includes all four; not in the bundle |
-| `dist/darshana.cyr` | 2,442 | the bundle: 2,422 module lines plus 20 that `distlib` adds (header, `# Requires`, separators) |
+| `src/sanitize.cyr` | 206 | `tty_sanitize_buf`, `tty_has_ctl` (ADR 0004). Pure |
+| `src/main.cyr` | 29 | in-tree entry that includes all four; not in the bundle |
+| `dist/darshana.cyr` | 2,604 | the bundle: 2,584 module lines plus 20 that `distlib` adds (header, `# Requires`, separators) |
 | `dist/darshana.deps` | 4 | sidecar: 2 stdlib leaves, `syscalls` and `io`, derived by `distlib`'s compile-verify |
 
 **Platforms.** Linux on x86_64 and aarch64, and AGNOS. Every syscall-touching
-function has a peer in each target gate, enforced by `scripts/platform-gate.sh`'s
+function has a peer in each target gate, or one copy after both where the calls
+have the same names on each (`tty_open_signalfd`, `tty_close_signalfd`), enforced by `scripts/platform-gate.sh`'s
 peer rule. `src/` issues no raw `syscall(`: every kernel call is a stdlib wrapper,
 and `src/`'s syscall allowlist is empty. On AGNOS, since 1.5.0 (ADR 0007), on
 agnos 1.57.13 and later:
@@ -65,11 +70,12 @@ agnos 1.57.13 and later:
 | `tty_isatty_is_per_fd()` | 1 | since 1.6.0 (ADR 0008). 0 before 1.57.13 and under mirshi before 1.12.1, where `tty_isatty` answers about the console. Always 1 on Linux |
 | `tty_winsize(fd, …)`, `tty_winsize_or` | the window's grid when `fd` is a terminal emulator's channel with a size set; the console's grid for every other `fd` | since 1.8.0 (ADR 0010), on agnos 1.57.17 and later, `chan_op#97`. Before that, and on an unsized window, the console's grid (winsize#60). puka 0.7.3 sets no size yet |
 | `tty_winsize_px(fd, …)` | the same grid, and the window's pixels if the emulator gave them | 0 × 0, "not reported", otherwise: always on the console, whose pixel size agnos has no call for |
-| `tty_echo_off`, `tty_flush_input` | 0 on the console | console_mode#110 (`CM_NOECHO \| CM_FLUSH`, `CM_FLUSH`). -1 on a channel (the emulator runs its own echo), on anything else, before 1.57.13 and under mirshi before 1.12.1 |
+| `tty_echo_off`, `tty_flush_input` | 0 on the console | console_mode#110 (`CM_FLUSH`, then `CM_NOECHO` if it is clear; `CM_FLUSH` alone). -1 on a channel (the emulator runs its own echo), on anything else, before 1.57.13 and under mirshi before 1.12.1 |
 | `tty_cooked`, `tty_forget` | 0 | restore the console's echo state from before / free the slot with no call |
 | `tty_raw`, `tty_raw_nonblock` | -1 | no termios; raw keyboard input is out of scope (roadmap) |
 | `TTY_SIGMASK_WINCH` signalfd | reads 28 when the window's size changes, pixels included | from agnos 1.57.17, run by `tests/agnos_live.cyr`. The console's own post, from 1.57.13, is agnos's to prove (its tty-smoke T7); darshana has not run it. mirshi raises neither |
 | `TTY_SIGMASK_PIPE` signalfd | never fires | agnos has no SIGPIPE |
+| `tty_read_signal(fd)` | the signal; 0 when none waits; -1 when `fd` is not a signalfd | the last since 1.8.1, on 1.57.13 and later, with nothing read. An older kernel cannot say what `fd` is |
 
 The arms ask once per process whether the kernel has the two calls
 (`console_mode#110`'s query), and keep the answer; `tty_isatty_is_per_fd()` is
@@ -81,18 +87,18 @@ host signal ends the program instead of reaching a signalfd.
 
 | Suite | Assertions | Covers | Run |
 |---|---:|---|---|
-| `tests/darshana.tcyr` | 446 | the pure surface, constant values, exact bytes, rejections, the SGR scanner's contract edges, live-fd signalfd and winsize | `cyrius test` |
-| `tests/pty.tcyr` | 139 | a real pseudo-terminal: every mode, restore byte-for-byte, mode switches, flush, hangup and `tty_forget`, fd aliasing, fd-1 escape capture, the window size and its pixel fields read back | `cyrius test` |
+| `tests/darshana.tcyr` | 463 | the pure surface, constant values, exact bytes, rejections, the SGR scanner's contract edges, every byte value and character at every offset of a sanitizer word, no read past `len` (against a closed page), signalfds: close-on-exec and blocking, two at once, and `tty_read_signal` on what is not one | `cyrius test` |
+| `tests/pty.tcyr` | 183 | a real pseudo-terminal, also as fd 0: every mode, restore byte-for-byte, every mode switch, a second fd refused across modes, flush, hangup and `tty_forget`, fd aliasing, fd-1 escape capture, five emitters that write once, and where `tty_clipboard_set` splits, a 6,000-byte paste before a password prompt, the save slot when a signal handler leaves or enters a mode before, during or after TCSETS, the window size and its pixel fields read back | `cyrius test` |
 | `tests/identity.tcyr` | 33 | every `_buf` composer over its whole domain inside guard regions; the SGR scanner against independent references, chunked against whole; **20 frozen digests** | `cyrius test` |
-| `tests/agnos.tcyr` | 49 | the AGNOS arm's constants, the stdlib values it relies on, the winsize decode, and every path that makes no syscall (out-of-range fds, the old-kernel answers, `tty_isatty_is_per_fd` from either cached answer, the slot) | `cyrius build --agnos` then run it on the Linux host |
-| `tests/agnos_live.cyr` | 129 | the AGNOS arm on a real agnos kernel: `tty_isatty_is_per_fd` making the real query, `tty_isatty` per fd, echo-off and its slot, flush, a #97 channel endpoint, winsize and `tty_winsize_px` on the console and inside a terminal emulator's window (unsized, sized, resized under a reader), a WINCH signalfd in that window, a signalfd reading a self-sent SIGINT, and the rollback of a refused signalfd | `bash scripts/ci.sh agnos-live` (QEMU) |
+| `tests/agnos.tcyr` | 51 | the AGNOS arm's constants, the stdlib values it relies on, the winsize decode, and every path that makes no syscall (out-of-range fds, the old-kernel answers, `tty_isatty_is_per_fd` from either cached answer, the slot) | `cyrius build --agnos` then run it on the Linux host |
+| `tests/agnos_live.cyr` | 154 | the AGNOS arm on a real agnos kernel: `tty_isatty_is_per_fd` making the real query, `tty_isatty` per fd, echo-off and its slot, flush, a #97 channel endpoint, winsize and `tty_winsize_px` on the console and inside a terminal emulator's window (unsized, sized, resized under a reader), a WINCH signalfd in that window, a signalfd reading a self-sent SIGINT, the rollback of a refused signalfd, keys typed on a USB keyboard before each flush, and echo-off shared with a child or taken after another reader | `bash scripts/ci.sh agnos-live` (QEMU) |
 
-**667 on x86_64; 618 on aarch64** (the AGNOS suite is x86_64-hosted), plus 129
-on agnos. All green at 1.8.0 on x86_64, under `CYRIUS_DCE=1`, under
+**730 on x86_64; 679 on aarch64** (the AGNOS suite is x86_64-hosted), plus 154
+on agnos. All green at 1.8.1 on x86_64, under `CYRIUS_DCE=1`, under
 qemu-aarch64, on a Raspberry Pi 4 (Linux 7.0), and on agnos 1.58.2 in QEMU.
 The totals are pinned in `scripts/ci.sh`, and the live suite's in
-`scripts/agnos-live.sh`. Run with a sized terminal on stdin, the unit suite adds
-four live-TTY winsize assertions (450); CI has no TTY and pins 446.
+`scripts/agnos-live.sh`. They no longer depend on what stdin is (through 1.8.0
+the unit suite asserted more on a terminal).
 
 A digest that moves means a frozen byte moved. The digests freeze:
 - since v1.0.0: the RGB, 256, SGR, reset and dec composers; the fixed, SGR, RGB
@@ -109,9 +115,9 @@ A digest that moves means a frozen byte moved. The digests freeze:
 ## Gates
 
 `bash scripts/ci.sh all` runs exactly what CI runs: 16 gates.
-- toolchain, deps (`--verify`), smoke-binary, lint;
-- unit, pty, identity, examples (the no-TTY path and the real TTY path under
-  `script(1)`), agnos, aarch64;
+- toolchain, deps (`--verify`), smoke-binary, lint (with `cyrius fmt --check`);
+- unit, pty, identity, examples (the no-TTY path, and the real TTY path under
+  `script(1)`, ended by a key and by SIGTERM), agnos, aarch64;
 - agnos-live: the released agnos 1.58.2 and gnoboot 0.10.0, pinned by SHA-256 in
   `scripts/agnos-live.sh`, emulated in QEMU. It needs `qemu-system-x86_64`, OVMF,
   parted and mtools, and the network until both images are in `build/agnos-pins/`;
@@ -122,9 +128,9 @@ fatal.
 
 | Script | Enforces |
 |---|---|
-| `scripts/smoke.sh` | dist drift for both artifacts; the surface in both directions and against ADR 0003; stack-buffer budgets (22 buffers); docstrings (every public fn states its return, every `_buf` its byte budget, every constant is documented) |
-| `scripts/syscall-audit.sh` | `src/` issues no raw syscall; called wrappers come from an allowlist of 10; no syscall number written as a literal anywhere — `syscall(1, …)` included — and no locally declared number outside an arch gate. Has `--self-test` |
-| `scripts/platform-gate.sh` | Linux ioctl tokens only inside the Linux gate, agnos-only wrappers only inside the AGNOS gate (positional, corpus-wide); every platform peer has one definition per gate and none outside (the peer rule). Has `--self-test` |
+| `scripts/smoke.sh` | dist drift for both artifacts; the surface in both directions and against ADR 0003; stack-buffer budgets (19 buffers); `programs/surface.cyr` naming every symbol with its arguments, which the smoke-binary, agnos and aarch64 gates then compile; docstrings (every public fn states its return, every `_buf` its byte budget, every constant is documented) |
+| `scripts/syscall-audit.sh` | `src/` issues no raw syscall; called wrappers come from an allowlist of 12; no syscall number written as a literal anywhere — `syscall(1, …)` included — and no locally declared number, in any form, outside an arch gate; no `asm` in `src/` or the examples. Has `--self-test` |
+| `scripts/platform-gate.sh` | Linux ioctl tokens only inside the Linux gate, agnos-only wrappers only inside the AGNOS gate (positional, corpus-wide); every platform peer has one definition per gate and none outside, and no public function is in one gate alone (the peer rule). Has `--self-test` |
 
 ## Dependencies
 
@@ -162,9 +168,9 @@ Nine. Versions, pins and darshana tags read from each consumer's manifest (and
 thoth's vendored bundle) on 2026-12-24, and the calls each makes from its code
 the same day. Seven are on darshana **1.7.0**, kii among them, which asked for
 it; anuenue and darshini are on **1.6.0**. thoth is on cyrius 6.7.24, the rest
-on 6.7.18. None is on 1.7.1 or 1.8.0 yet, and none has to change its code. All
+on 6.7.18. None is on 1.7.1 or later yet, and none has to change its code. All
 nine have an AGNOS target, so the eight on 6.7.18 should move to cyrius 6.7.22 or
-later before they take 1.8.0, and each one's roadmap says so: the six that call
+later before they take 1.8.0 or 1.8.1, and each one's roadmap says so: the six that call
 `tty_winsize` do not build for AGNOS otherwise, and agora and jalwa build with a
 warning.
 
@@ -197,24 +203,24 @@ emulator sets one.
   order in ADR 0002 puts `tty_cooked()` first for that reason.
 - **`tio_load32` / `tio_store32` bounds-check nothing**, deliberately (ADR 0003).
 - **No capability negotiation.** darshana emits vt100/xterm sequences
-  unconditionally (architecture note 002).
+  unconditionally (architecture note 002), but for `tty_title` on the Linux
+  console (ADR 0011).
 
 ## Release process
 
 1. `bash scripts/ci.sh all` — every gate, x86_64 and qemu-aarch64.
 2. On the Pi: build `programs/smoke.cyr`, `tests/darshana.tcyr`, `tests/pty.tcyr`
    and `tests/identity.tcyr` with `cyrius build --aarch64`, `scp` them to the Pi,
-   run them, and diff the identity digests against x86_64's. Run them in a
-   terminal that has a size, such as `ssh -t pi`, or under `script(1)` after
-   `stty rows 24 cols 80`. A 0×0 pty fails the unit suite's two live-TTY winsize
-   assertions. Strip the pty's `\r` before diffing.
+   run them, and diff the identity digests against x86_64's.
 3. When agnos or gnoboot has released since the pin, move `PIN_AGNOS` /
    `PIN_GNOBOOT` and their SHA-256 in `scripts/agnos-live.sh` to the new
    release. For a kernel that is not released, `bash scripts/agnos-live.sh`
    boots the sibling `../agnos` and `../gnoboot` builds, or `AGNOS_KERNEL` /
    `GNOBOOT_EFI`. Exit 2 is VOID: nothing was measured, so it is not a pass.
-4. Bump `VERSION`, add the matching `## [X.Y.Z]` CHANGELOG section (moving
-   `[Unreleased]` into it), refresh this file, and run `cyrius distlib`.
+4. Bump `VERSION`, move `tag = ` in `docs/examples/raw_loop.cyr` and
+   `docs/guides/upgrading.md` to it, add the matching `## [X.Y.Z]` CHANGELOG
+   section (moving `[Unreleased]` into it), refresh this file, and run
+   `cyrius distlib`. Then `bash scripts/ci.sh docs`.
 5. Tag `X.Y.Z`. `.github/workflows/release.yml` gates on CI, verifies the version
-   against the tag, regenerates dist and publishes the bundle, the package and
+   against the tag and the committed dist against a fresh one, and publishes the bundle, the package and
    `SHA256SUMS`.

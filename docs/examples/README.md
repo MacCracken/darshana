@@ -2,9 +2,11 @@
 
 Runnable programs. Each builds from the project root and each is built
 **and executed** by CI — twice since v1.1.4: once with stdin from
-`/dev/null` (the no-TTY path), and once under `script(1)` with a real
-pseudo-terminal and a `q` keypress, which drives the loop and the teardown
-and requires the alt screen to be left and the terminal restored. Through
+`/dev/null` (the no-TTY path), and under `script(1)` with a real
+pseudo-terminal, ended once by a `q` keypress and, since v1.8.1, once by a
+SIGTERM. Each drives the loop and the teardown, and requires the alt screen
+to be entered and left, the cursor shown again and the terminal restored.
+Through
 v1.1.3 only the no-TTY path ran, so an example could lose its
 `tty_cooked()` and stay green.
 
@@ -41,15 +43,17 @@ to happen in:
   reads that byte *and* watches the signalfd, because whether a given
   Ctrl-C becomes a byte or a signal depends on when the terminal entered
   raw mode.
-- **Redraws on `SIGWINCH`.** Re-queries `tty_winsize` each frame and
-  anchors a line to the bottom row, so resizing the window visibly
-  re-lays-out.
+- **Redraws on `SIGWINCH`.** `tty_read_signal` says which signal came; the
+  redraw asks `tty_winsize_or` again (a pty nobody sized gets 24 x 80, not
+  0 x 0) and anchors a line to the bottom row, so resizing the window
+  visibly re-lays-out.
 - **Restores everything, once, from every path.** One `ex_teardown()`
   reached by normal quit, by a signal, and by a read error. The order is
   ADR 0002's as amended in v1.1.4 — **cooked mode first**, then cursor
-  show, alt-screen leave, SGR reset, and **close signalfd last** — and each
-  call is idempotent, which is what makes it safe to reach from more than
-  one place. Cooked mode first because every later step writes to fd 1,
+  show, alt-screen leave, SGR reset, and **close signalfd last**. It runs
+  once: `tty_cooked()` may be repeated, but a second `tty_close_signalfd`
+  closes whatever has been given that fd number since. Cooked mode first
+  because every later step writes to fd 1,
   and a write to a pipe whose reader has gone raises SIGPIPE and kills the
   process; close last because its unblock delivers any signal that arrived
   unread. (Through v1.1.3 cooked mode was fourth.)

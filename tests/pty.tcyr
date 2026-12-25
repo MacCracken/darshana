@@ -5,9 +5,7 @@
 # covered by tests/darshana.tcyr. What that suite *cannot* reach
 # under `cyrius test` is the syscall-touching surface — `tty_raw` /
 # `tty_cooked` (TCGETS/TCSETS ioctls) and `tty_winsize` — because
-# they need a real TTY fd, and the v0.5.0 live-fd tests only fire
-# when the runner happens to have a controlling TTY on fd 0 (CI does
-# not). This harness manufactures its own TTY: it opens a pseudo-
+# they need a real TTY fd. This harness manufactures its own TTY: it opens a pseudo-
 # terminal, drives darshana against the slave end, and observes the
 # results on the master end. That makes the coverage deterministic in
 # CI instead of opportunistic.
@@ -19,7 +17,8 @@
 # consumer-side PTY smoke (cyim / chakshu) still covers the live path
 # end-to-end. No read here can block: the master is opened O_NONBLOCK
 # and drained through a bounded retry loop, so a wedged kernel buffer
-# can never hang the suite.
+# can never hang the suite. A forked child is waited for with a limit
+# and then killed (_pty_reap).
 #
 # Linux-only — the whole pty/devpts mechanism (TIOCGPTN, TIOCSPTLCK)
 # is Linux ABI. On any other target the body compiles to a single
@@ -61,16 +60,23 @@ var PTY_TIOCSPTLCK   = 0x40045431;  # _IOW('T',0x31,int)  — (un)lock slave
 var PTY_TIOCSWINSZ   = 0x5414;      # set window size
 var PTY_ONLCR        = 0x4;         # c_oflag: map \n -> \r\n on output
 var PTY_FIONREAD     = 0x541B;      # bytes waiting to be read (v1.3.0)
-# nanosleep and prlimit64 have no stdlib constant on either arch, so they
-# are gated by hand. Getting these wrong is not harmless: aarch64 syscall
-# 35 is `unlinkat`, not `nanosleep`.
+var PTY_TIOCSCTTY    = 0x540E;      # take as the controlling terminal
+var PTY_TIOCSPGRP    = 0x5410;      # set the foreground process group
+var PTY_ECHO_ECHONL  = 0x48;        # c_lflag: ECHO | ECHONL (see its use)
+# prlimit64, rt_sigaction, setitimer and setpgid have no stdlib constant
+# on both arches, so they are gated by hand. Getting these wrong is not
+# harmless: aarch64 syscall 35 is `unlinkat`, not `nanosleep`.
 #ifdef CYRIUS_ARCH_X86
-var PTY_SYS_NANOSLEEP = 35;
 var PTY_SYS_PRLIMIT64 = 302;
+var PTY_SYS_RT_SIGACTION = 13;
+var PTY_SYS_SETITIMER = 38;
+var PTY_SYS_SETPGID = 109;
 #endif
 #ifdef CYRIUS_ARCH_AARCH64
-var PTY_SYS_NANOSLEEP = 101;
 var PTY_SYS_PRLIMIT64 = 261;
+var PTY_SYS_RT_SIGACTION = 134;
+var PTY_SYS_SETITIMER = 103;
+var PTY_SYS_SETPGID = 154;
 #endif
 var PTY_RLIMIT_NOFILE = 7;          # resource id for the fd ceiling
 
@@ -83,12 +89,12 @@ var PTY_RLIMIT_NOFILE = 7;          # resource id for the fd ceiling
 # lines are inlined here rather than growing the dependency closure for
 # a test.
 fn _pty_dup2(oldfd, newfd) {
-#ifdef CYRIUS_ARCH_X86
+    #ifdef CYRIUS_ARCH_X86
     return syscall(SYS_DUP2, oldfd, newfd);
-#endif
-#ifdef CYRIUS_ARCH_AARCH64
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
     return syscall(SYS_DUP3, oldfd, newfd, 0);
-#endif
+    #endif
 }
 
 # Bytes waiting on `fd`'s input queue, or -1 if FIONREAD fails (v1.3.0).
@@ -116,7 +122,7 @@ fn _pty_nap() {
     var ts[16];
     store64(&ts, 0);
     store64(&ts + 8, 1000000);      # tv_sec = 0, tv_nsec = 1e6 (1ms)
-    syscall(PTY_SYS_NANOSLEEP, &ts, 0);
+    syscall(SYS_NANOSLEEP, &ts, 0);
     return 0;
 }
 
@@ -170,6 +176,250 @@ fn _pty_expect(fd, want, want_len) {
     return 1;
 }
 
+# How the bytes on `fd`, the non-blocking read end of a SOCK_SEQPACKET pair,
+# were split into writes (v1.8.1): one read there returns one write, where a
+# pty or a pipe joins them. Returns the lengths in order as one number, three
+# digits each: writes of 7, 64 and 1 bytes are 7064001.
+fn _pty_records(fd) {
+    var rec[128];
+    var lens = 0;
+    var it = 0;
+    while (it < 64) {
+        var n = sys_read(fd, &rec, 128);
+        if (n <= 0) { return lens; }
+        lens = lens * 1000 + n;
+        it = it + 1;
+    }
+    return lens;
+}
+
+# Wait for the child `pid`, for about `ms` ms and then killing it. Returns its
+# exit code, or 0 if it did not exit by itself: 0 is no child's success here
+# (v1.8.1).
+fn _pty_reap(pid, ms) {
+    var st[8];
+    store64(&st, 0);
+    while (sys_waitpid(pid, &st, WNOHANG) == 0) {
+        if (ms == 0) { sys_kill(pid, SIGKILL); }
+        _pty_nap();
+        ms = ms - 1;
+    }
+    if ((load64(&st) & 0x7F) != 0) { return 0; }
+    return (load64(&st) >> 8) & 0xFF;
+}
+
+# The save slot around TCSETS (v1.8.1). From a background process group
+# TCGETS works, but TCSETS raises SIGTTOU before it changes anything, or
+# fails with EIO when the group is orphaned. So a child can run a signal
+# handler exactly between tty_raw's two halves, and can have TCSETS fail
+# alone. Nothing here depends on timing.
+var _pty_ttou_fd = 0 - 1;
+var _pty_ttou_held = 0;
+
+# SIGTTOU, delivered inside tty_raw's TCSETS: a consumer's handler, which
+# calls tty_cooked() and returns. It records whether the slot already held
+# the terminal, and takes the foreground, so that the TCSETS the kernel
+# restarts then goes through.
+fn _pty_on_ttou(sig) {
+    if (_tty_in_raw == 1 && _tty_raw_fd == _pty_ttou_fd) { _pty_ttou_held = 1; }
+    tty_cooked();
+    _pty_take_fg();
+    return 0;
+}
+
+fn _pty_take_fg() {
+    var pg[8];
+    store64(&pg, sys_getpid());
+    return sys_ioctl(_pty_ttou_fd, PTY_TIOCSPGRP, &pg);
+}
+
+#ifdef CYRIUS_ARCH_X86
+# Where an x86_64 handler returns to (aarch64 returns through the vDSO).
+# `leave` undoes this fn's own prologue: the kernel finds its frame by rsp.
+fn _pty_sigreturn() {
+    asm {
+        0xC9;                               # leave
+        0xB8; 0x0F; 0x00; 0x00; 0x00;       # mov eax, 15 (rt_sigreturn)
+        0x0F; 0x05;                         # syscall
+    }
+    return 0;
+}
+#endif
+
+# Have `sig` run the handler `fp`, with SA_RESTART or without.
+fn _pty_handle(sig, fp, restart) {
+    var act[32];                        # handler, flags, restorer, mask
+    var flags = 0;
+    if (restart == 1) { flags = 0x10000000; }
+    store64(&act, fp);
+    store64(&act + 16, 0);
+    store64(&act + 24, 0);
+    #ifdef CYRIUS_ARCH_X86
+    flags = flags | 0x04000000;         # SA_RESTORER
+    store64(&act + 16, &_pty_sigreturn);
+    #endif
+    store64(&act + 8, flags);
+    return syscall(PTY_SYS_RT_SIGACTION, sig, &act, 0, 8);
+}
+
+# SIGTTOU again, but this handler puts the program back into raw mode, which
+# is what the tty_raw docstring advises after a stop and `fg`.
+fn _pty_on_ttou_raw(sig) {
+    _pty_on_ttou(sig);
+    tty_raw(_pty_ttou_fd);
+    return 0;
+}
+
+# And one that enters raw mode without leaving first.
+fn _pty_on_ttou_enter(sig) {
+    _pty_take_fg();
+    tty_raw(_pty_ttou_fd);
+    return 0;
+}
+
+# SIGALRM, from a timer, so at any moment of a mode change. The handler does in
+# turn what a consumer's may: leaves the mode; leaves it and enters one of the
+# three; enters one without leaving first.
+var _pty_alrm_fd = 0 - 1;
+var _pty_alrm_runs = 0;
+fn _pty_enter(k) {
+    if (k == 0) { return tty_raw(_pty_alrm_fd); }
+    if (k == 1) { return tty_raw_nonblock(_pty_alrm_fd); }
+    return tty_echo_off(_pty_alrm_fd);
+}
+fn _pty_on_alrm(sig) {
+    _pty_alrm_runs = _pty_alrm_runs + 1;
+    var what = _pty_alrm_runs % 7;
+    if (what < 4) { tty_cooked(); }
+    if (what > 0) { _pty_enter((what - 1) % 3); }
+    return 0;
+}
+
+# The mode `fd` is really in, numbered as the library numbers its own: 0
+# cooked, 1 raw, 2 raw with VMIN = 0, 3 echo off.
+fn _pty_mode_of(fd) {
+    var t[60];
+    sys_ioctl(fd, TCGETS, &t);
+    if ((tio_load32(&t, 12) & TIO_ICANON) != 0) {
+        if ((tio_load32(&t, 12) & TIO_ECHO) != 0) { return 0; }
+        return 3;
+    }
+    if (load8(&t + TIO_CC_BASE + TIO_VMIN) == 0) { return 2; }
+    return 1;
+}
+
+# Runs in a forked child. Enters each mode while that timer interrupts it, and
+# looks each time the calls have returned. Returns 1 if the slot always told
+# the truth about the terminal, + 2 if 300 signals were handled, + 4 if
+# tty_cooked() always brought back every byte of the first termios. (1.8.0
+# fails the last for about one signal in six.)
+fn _pty_race_child(slave) {
+    var alrm = 1 << 13;                 # SIGALRM is 14
+    var every[32];                      # { interval, first } as { s, us }
+    store64(&every, 0);
+    store64(&every + 8, 211);
+    store64(&every + 16, 0);
+    store64(&every + 24, 211);
+    var orig[60];
+    var t[60];
+    memset(&orig, 0, 60);               # the kernel fills 36 of the 60
+    memset(&t, 0, 60);
+    sys_ioctl(slave, TCGETS, &orig);
+    _pty_alrm_fd = slave;
+    sys_sigprocmask(SIG_BLOCK, &alrm, 0);
+    _pty_handle(14, &_pty_on_alrm, 1);
+    syscall(PTY_SYS_SETITIMER, 0, &every, 0);
+    var lied = 0;
+    var lost = 0;
+    var i = 0;
+    while (_pty_alrm_runs < 300 && i < 1000000) {
+        sys_sigprocmask(SIG_UNBLOCK, &alrm, 0);
+        var rc = _pty_enter(i % 3) + _pty_enter((i / 3) % 3);
+        sys_sigprocmask(SIG_BLOCK, &alrm, 0);
+        var says = 0;
+        if (_tty_in_raw == 1) { says = _tty_mode; }
+        if (rc != 0 || _pty_mode_of(slave) != says) { lied = lied + 1; }
+        tty_cooked();
+        sys_ioctl(slave, TCGETS, &t);
+        var k = 0;
+        while (k < 60) {
+            if (load8(&t + k) != load8(&orig + k)) { lost = lost + 1; k = 60; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var got = 0;
+    if (lied == 0) { got = 1; }
+    if (_pty_alrm_runs >= 300) { got = got + 2; }
+    if (lost == 0) { got = got + 4; }
+    return got;
+}
+
+# Runs in a forked child, which becomes a session leader with `slave` as its
+# controlling terminal. Returns 1 if the slot was held when TCSETS was issued,
+# + 2 if it was held again after a handler that freed it, + 4 if a tty_raw
+# whose TCSETS fails answered -1 and left it free, + 16 if a mode switch that
+# failed did not take back a slot the handler had freed, + 32 if a tty_raw that
+# failed left alone the raw mode its handler had entered, for tty_cooked() to
+# undo, + 64 if a call restarted after its handler entered another mode recorded
+# its own, + 128 if a tty_raw after a failed one really entered raw mode; or 8 if
+# the kernel would not give it the terminal.
+fn _pty_slot_child(slave) {
+    if (sys_setsid() < 0) { return 8; }
+    if (sys_ioctl(slave, PTY_TIOCSCTTY, 0) < 0) { return 8; }
+    _pty_ttou_fd = slave;
+    _tty_raw_fd = 0 - 1;                # not left over from an earlier group
+    _pty_handle(22, &_pty_on_ttou, 1);  # SIGTTOU
+    var fg[8];
+    store64(&fg, sys_getpid());
+
+    # A background group of its own, not orphaned: its parent is in the
+    # session and outside the group.
+    var bg = sys_fork();
+    if (bg == 0) {
+        syscall(PTY_SYS_SETPGID, 0, 0);
+        var got = 0;
+        if (tty_raw(slave) == 0 && _tty_in_raw == 1) { got = 2; }
+        got = got + _pty_ttou_held;
+        # In the background again, on a slot that is held. The handler frees
+        # it, and with no SA_RESTART the switch then fails with EINTR.
+        tty_raw(slave);
+        sys_ioctl(slave, PTY_TIOCSPGRP, &fg);
+        _pty_handle(22, &_pty_on_ttou, 0);
+        if (tty_raw_nonblock(slave) == 0 - 1 && _tty_in_raw == 0) { got = got + 16; }
+        tty_cooked();
+        sys_ioctl(slave, PTY_TIOCSPGRP, &fg);
+        _pty_handle(22, &_pty_on_ttou_raw, 0);
+        var ft[60];
+        var failed = tty_raw(slave);
+        sys_ioctl(slave, TCGETS, &ft);
+        if (failed == 0 - 1 && (tio_load32(&ft, 12) & TIO_ICANON) == 0) {
+            tty_cooked();
+            sys_ioctl(slave, TCGETS, &ft);
+            if ((tio_load32(&ft, 12) & TIO_ICANON) != 0) { got = got + 32; }
+        }
+        sys_ioctl(slave, PTY_TIOCSPGRP, &fg);
+        _pty_handle(22, &_pty_on_ttou_raw, 1);
+        if (tty_raw_nonblock(slave) == 0 && _tty_mode == 2 && _pty_mode_of(slave) == 2) { got = got + 64; }
+        tty_cooked();
+        sys_ioctl(slave, PTY_TIOCSPGRP, &fg);
+        _pty_handle(22, &_pty_on_ttou_enter, 0);
+        failed = tty_raw(slave);
+        if (failed == 0 - 1 && tty_raw(slave) == 0 && _pty_mode_of(slave) == 1) { got = got + 128; }
+        tty_cooked();
+        sys_exit(got);
+    }
+    var seen = _pty_reap(bg, 1000);
+
+    # That child took the foreground with it, so this group is a background
+    # one now, and orphaned: a session leader's parent is outside the session.
+    var t[60];
+    if (sys_ioctl(slave, TCGETS, &t) == 0) {
+        if (tty_raw(slave) == 0 - 1 && _tty_in_raw == 0) { seen = seen + 4; }
+    }
+    return seen;
+}
+
 # Emit a grep-able skip marker to stdout. Every branch that bails
 # because the kernel denied a pty step prints one of these, so a
 # degraded run (sandbox / seccomp / no devpts) is VISIBLY distinct
@@ -188,14 +438,14 @@ fn _pty_skip(reason) {
 fn main() {
     alloc_init();
 
-#ifdef CYRIUS_TARGET_LINUX
+    #ifdef CYRIUS_TARGET_LINUX
 
     # ----- PTY setup -------------------------------------------------
     # open("/dev/ptmx", O_RDWR|O_NOCTTY|O_NONBLOCK) → master.
     test_group("pty.tcyr — open pseudo-terminal");
     var master_closed = 0;           # the hangup group (v1.1.4) closes it early
     var master = sys_open("/dev/ptmx",
-        PTY_O_RDWR | PTY_O_NOCTTY | PTY_O_NONBLOCK, 0);
+      PTY_O_RDWR | PTY_O_NOCTTY | PTY_O_NONBLOCK, 0);
     if (master >= 0) {
         # Unlock the slave: ioctl(master, TIOCSPTLCK, &0).
         var lockarg[4];
@@ -244,6 +494,14 @@ fn main() {
                     assert_eq(tty_isatty(dn), 0, "/dev/null is not a TTY (isatty=0)");
                     file_close(dn);
                 }
+                # A pipe answers some terminal ioctls (FIONREAD), so it can
+                # pass a check /dev/null fails (v1.8.1).
+                var pp[8];
+                if (sys_pipe(&pp) >= 0) {
+                    assert_eq(tty_isatty(tio_load32(&pp, 0)), 0, "a pipe is not a TTY (v1.8.1)");
+                    file_close(tio_load32(&pp, 0));
+                    file_close(tio_load32(&pp, 4));
+                }
 
                 # ----- tty_winsize set/get round-trip ----------------
                 # Set a known geometry on the slave, read it back via
@@ -260,7 +518,7 @@ fn main() {
                     var rows = 0;
                     var cols = 0;
                     assert_eq(tty_winsize(slave, &rows, &cols), 0,
-                        "tty_winsize succeeds on live slave");
+                      "tty_winsize succeeds on live slave");
                     assert_eq(rows, 24, "tty_winsize read back rows = 24");
                     assert_eq(cols, 80, "tty_winsize read back cols = 80");
 
@@ -280,6 +538,18 @@ fn main() {
                         tty_winsize_or(slave, &wo_r, &wo_c, 25, 81);
                         assert_eq(wo_r, 25, "winsize_or: 0x0 → the default rows");
                         assert_eq(wo_c, 81, "winsize_or: 0x0 → the default cols");
+                        # One zero dimension makes the other worthless too, and
+                        # the call answers 0 all the same (v1.8.1).
+                        store64(&wszero, 24);
+                        syscall(SYS_IOCTL, slave, PTY_TIOCSWINSZ, &wszero);
+                        var wo_rc = tty_winsize_or(slave, &wo_r, &wo_c, 25, 81);
+                        assert_eq(wo_rc * 1000000 + wo_r * 1000 + wo_c, 25081,
+                          "winsize_or: 24x0 → 0, and both defaults (v1.8.1)");
+                        store64(&wszero, 80 << 16);
+                        syscall(SYS_IOCTL, slave, PTY_TIOCSWINSZ, &wszero);
+                        wo_rc = tty_winsize_or(slave, &wo_r, &wo_c, 25, 81);
+                        assert_eq(wo_rc * 1000000 + wo_r * 1000 + wo_c, 25081,
+                          "winsize_or: 0x80 → 0, and both defaults (v1.8.1)");
                         syscall(SYS_IOCTL, slave, PTY_TIOCSWINSZ, &wsset);   # back to 24x80
                     }
                     var wo_dn = sys_open("/dev/null", 2, 0);
@@ -320,7 +590,7 @@ fn main() {
                     var brows = 0;
                     var bcols = 0;
                     assert_eq(tty_winsize(slave, &brows, &bcols), 0,
-                        "tty_winsize succeeds on a multi-byte geometry");
+                      "tty_winsize succeeds on a multi-byte geometry");
                     assert_eq(brows, 291,  "u16 high byte decoded for rows (0x0123)");
                     assert_eq(bcols, 1110, "u16 high byte decoded for cols (0x0456)");
                     # Restore the sane geometry for anything downstream.
@@ -346,7 +616,7 @@ fn main() {
                     var pxw = 0;
                     var pxh = 0;
                     assert_eq(tty_winsize_px(slave, &pr, &pc, &pxw, &pxh), 0,
-                        "tty_winsize_px succeeds on live slave");
+                      "tty_winsize_px succeeds on live slave");
                     assert_eq(pr * 10000 + pc, 2911110, "rows and cols decoded as tty_winsize does (291, 1110)");
                     assert_eq(pxw, 1929, "pixel width is the u16 at offset 4 (0x0789)");
                     assert_eq(pxh, 2748, "pixel height is the u16 at offset 6 (0x0ABC)");
@@ -359,7 +629,7 @@ fn main() {
                     pxw = 7;
                     pxh = 7;
                     assert_eq(tty_winsize_px(slave, &pr, &pc, &pxw, &pxh), 0,
-                        "a window with no pixel size still answers");
+                      "a window with no pixel size still answers");
                     assert_eq(pr * 1000 + pc, 24080, "...24 x 80");
                     assert_eq(pxw + pxh, 0, "...and 0 x 0 pixels, written, not left as they were");
                 }
@@ -378,13 +648,13 @@ fn main() {
                     var nrows = 12345;
                     var ncols = 54321;
                     assert_eq(tty_winsize(dn2, &nrows, &ncols), 0 - 1,
-                        "tty_winsize returns -1 on a live non-TTY fd");
+                      "tty_winsize returns -1 on a live non-TTY fd");
                     assert_eq(nrows, 12345, "tty_winsize leaves out_rows untouched on failure");
                     assert_eq(ncols, 54321, "tty_winsize leaves out_cols untouched on failure");
                     var nxp = 777;
                     var nyp = 888;
                     assert_eq(tty_winsize_px(dn2, &nrows, &ncols, &nxp, &nyp), 0 - 1,
-                        "tty_winsize_px returns -1 on a live non-TTY fd (v1.7.0)");
+                      "tty_winsize_px returns -1 on a live non-TTY fd (v1.7.0)");
                     assert_eq(nrows * 100000 + ncols, 1234554321, "tty_winsize_px leaves rows and cols untouched on failure");
                     assert_eq(nxp * 1000 + nyp, 777888, "...and both pixel out-pointers");
                     file_close(dn2);
@@ -420,15 +690,15 @@ fn main() {
                     assert_eq(lf & TIO_IEXTEN, 0, "IEXTEN cleared in raw");
                     # oflag (off 4) — post-processing off.
                     assert_eq(tio_load32(&raw, 4) & TIO_OPOST, 0,
-                        "OPOST cleared in raw");
+                      "OPOST cleared in raw");
                     # cflag (off 8) — 8-bit chars.
                     assert_eq(tio_load32(&raw, 8) & TIO_CS8, TIO_CS8,
-                        "CS8 set in raw");
+                      "CS8 set in raw");
                     # c_cc — byte-at-a-time, no timeout.
                     assert_eq(load8(&raw + TIO_CC_BASE + TIO_VMIN),  1,
-                        "VMIN = 1 in raw");
+                      "VMIN = 1 in raw");
                     assert_eq(load8(&raw + TIO_CC_BASE + TIO_VTIME), 0,
-                        "VTIME = 0 in raw");
+                      "VTIME = 0 in raw");
                     # iflag (off 0) — v1.1.4. A real pty's cooked iflag has
                     # ICRNL | IXON set, so these bits are live here; through
                     # v1.1.3 nothing asserted them on a real terminal, and a
@@ -475,7 +745,7 @@ fn main() {
                         ci = ci + 1;
                     }
                     assert_eq(diff, 0,
-                        "termios restored byte-for-byte after tty_cooked");
+                      "termios restored byte-for-byte after tty_cooked");
 
                     # ----- behavioral output round-trip (cooked) -----
                     # Back in cooked mode OPOST|ONLCR is on, so a lone
@@ -488,8 +758,8 @@ fn main() {
                     # against the snapshot so the test justifies its own
                     # expectation rather than assuming the pty default.
                     assert_eq(tio_load32(&snap, 4) & (TIO_OPOST | PTY_ONLCR),
-                        TIO_OPOST | PTY_ONLCR,
-                        "snap oflag has OPOST|ONLCR (justifies CRLF)");
+                      TIO_OPOST | PTY_ONLCR,
+                      "snap oflag has OPOST|ONLCR (justifies CRLF)");
                     var cmsg[3];
                     store8(&cmsg + 0, 0x41);   # 'A'
                     store8(&cmsg + 1, 0x0a);   # '\n'
@@ -553,6 +823,19 @@ fn main() {
                     var e_fgr  = _pty_expect(master, "\x1b[38;2;255;0;128m", 17);
                     tty_bg_rgb(1, 22, 200);
                     var e_bgr  = _pty_expect(master, "\x1b[48;2;1;22;200m", 16);
+                    # tty_title asks whether fd 1 is a Linux virtual
+                    # console. A pty says no. Then it is asked something a
+                    # pty answers instead, and the next bytes to arrive
+                    # must be the reset's: the title sent none.
+                    tty_title("hi", 2);
+                    var e_ttl  = _pty_expect(master, "\x1b]0;hi\x07", 7);
+                    var vt_req = _tty_vt_req;
+                    _tty_vt_req = TIOCGWINSZ;
+                    var vt_rc = tty_title("hi", 2);
+                    var vt_long = tty_title("hi", 257);
+                    tty_sgr_reset();
+                    var e_vt   = _pty_expect(master, "\x1b[0m", 4);
+                    _tty_vt_req = vt_req;
 
                     # Restore stdout BEFORE any assert / test_group.
                     _pty_dup2(saved1, 1);
@@ -575,7 +858,91 @@ fn main() {
                     assert_eq(e_rst,  1, "tty_sgr_reset emits CSI 0m");
                     assert_eq(e_fgr,  1, "tty_fg_rgb(255,0,128) emits CSI 38;2;255;0;128m");
                     assert_eq(e_bgr,  1, "tty_bg_rgb(1,22,200) emits CSI 48;2;1;22;200m");
+                    assert_eq(e_ttl,  1, "tty_title on a pty emits OSC 0 (v1.8.1)");
+                    assert_eq(e_vt,   1, "tty_title on a Linux virtual console emits nothing (v1.8.1)");
+                    assert_eq(vt_rc,  0, "...and answers 0");
+                    assert_eq(vt_long, 0 - 1, "...but still rejects len above 256");
                 }
+
+                # ----- how the emitters split their writes (v1.8.1) --
+                # A pty joins writes, so nothing above can tell one from
+                # two; but an escape in two writes can have another
+                # writer's output land inside it, and tty_clipboard_set
+                # encodes each piece into a 64-byte buffer.
+                var sq[8];
+                var sq_saved1 = syscall(SYS_DUP, 1);        # first: with no fd left, stdout would stay lost
+                if (sq_saved1 >= 0 && sys_socketpair(1, 5 | PTY_O_NONBLOCK, 0, &sq) >= 0) {   # AF_UNIX, SOCK_SEQPACKET
+                    var sq_out = tio_load32(&sq, 0);
+                    var sq_in = tio_load32(&sq, 4);
+                    var sq_codes[16];
+                    store64(&sq_codes, 1);
+                    store64(&sq_codes + 8, 31);
+                    var sq_text[100];
+                    memset(&sq_text, 0x61, 100);
+                    _pty_dup2(sq_out, 1);
+                    # Only fd 1 may decide that a title is withheld. This
+                    # question is one a terminal answers and a socket does
+                    # not, so on a terminal asking about fd 0 or 2 fails.
+                    var sq_req = _tty_vt_req;
+                    _tty_vt_req = TIOCGWINSZ;
+                    tty_title(&sq_text, 5);
+                    _tty_vt_req = sq_req;
+                    tty_sgr_list(&sq_codes, 2);
+                    tty_move(3, 5);
+                    tty_sgr(31);
+                    tty_fg_rgb(255, 0, 128);
+                    var sq_one = _pty_records(sq_in);
+                    tty_clipboard_set(&sq_text, 100);
+                    var sq_clip = _pty_records(sq_in);
+                    _pty_dup2(sq_saved1, 1);
+                    file_close(sq_saved1);
+                    file_close(sq_out);
+                    file_close(sq_in);
+                    test_group("pty.tcyr — how the emitters split their writes (v1.8.1)");
+                    assert_eq(sq_one, 10007006005017,
+                      "tty_title, tty_sgr_list, tty_move, tty_sgr, tty_fg_rgb: one write each (10, 7, 6, 5, 17 bytes)");
+                    assert_eq(sq_clip, 7064064008001, "tty_clipboard_set of 100 bytes: writes of 7, 64, 64, 8 and 1");
+                } else {
+                    if (sq_saved1 >= 0) { file_close(sq_saved1); }
+                    _pty_skip("dup or socketpair(SOCK_SEQPACKET) blocked");
+                }
+
+                # ----- the terminal on fd 0 (v1.8.1) -----------------
+                # Every consumer passes fd 0, and everything above uses the
+                # slave's own higher number: a library that refused fd 0
+                # passed every suite.
+                test_group("pty.tcyr — a terminal on fd 0 (v1.8.1)");
+                var z_r = 0;
+                var z_c = 0;
+                var z_t[60];
+                var z_saved = syscall(SYS_DUP, 0);
+                _pty_dup2(slave, 0);
+                assert_eq(tty_isatty(0), 1, "tty_isatty(0) = 1");
+                assert_eq(tty_winsize(0, &z_r, &z_c), 0, "tty_winsize(0) = 0");
+                assert_eq(tty_raw(0), 0, "tty_raw(0) = 0");
+                sys_ioctl(slave, TCGETS, &z_t);
+                assert_eq(tio_load32(&z_t, 12) & TIO_ICANON, 0, "...and the terminal is raw");
+                tty_cooked();
+                sys_ioctl(slave, TCGETS, &z_t);
+                assert_eq(tio_load32(&z_t, 12) & TIO_ICANON, TIO_ICANON, "tty_cooked() restores it");
+                var z_n = tty_raw_nonblock(0) + tty_echo_off(0) + tty_flush_input(0);
+                tty_cooked();
+                assert_eq(z_n, 0, "tty_raw_nonblock(0), tty_echo_off(0), tty_flush_input(0) = 0");
+                assert_eq(tty_winsize_px(0, &z_r, &z_c, &z_n, &z_n), 0, "tty_winsize_px(0) = 0");
+                # And a program started with stdin closed gets fd 0 for its
+                # signalfd, which is a descriptor and not a failure.
+                file_close(0);
+                var z_sfd = tty_open_signalfd(TTY_SIGMASK_WINCH);
+                fd_set_nonblocking(z_sfd);      # no read here can block
+                sys_kill(sys_getpid(), 28);
+                var z_sig = tty_read_signal(z_sfd);
+                tty_close_signalfd(z_sfd, TTY_SIGMASK_WINCH);
+                var z_open = sys_fcntl(0, F_GETFD, 0);
+                _pty_dup2(z_saved, 0);
+                file_close(z_saved);
+                assert_eq(z_sfd, 0, "tty_open_signalfd answers 0 when 0 is the free descriptor");
+                assert_eq(z_sig, 28, "tty_read_signal(0) reads it");
+                assert(z_open < 0, "tty_close_signalfd(0) closes it");
 
                 # ----- single-raw-fd model (F01a) --------------------
                 # tty_cooked() is zero-arg and restores the fd tty_raw
@@ -585,7 +952,14 @@ fn main() {
                 # (slave is restored + closed right after).
                 test_group("pty.tcyr — single-raw-fd model");
                 assert_eq(tty_raw(slave), 0, "tty_raw(slave) enters raw");
+                # Something else turns the echo on, and the repeat leaves it.
+                var rp_t[60];
+                sys_ioctl(slave, TCGETS, &rp_t);
+                tio_store32(&rp_t, 12, tio_load32(&rp_t, 12) | TIO_ECHO);
+                sys_ioctl(slave, TCSETS, &rp_t);
                 assert_eq(tty_raw(slave), 0, "tty_raw(slave) again idempotent (same fd)");
+                sys_ioctl(slave, TCGETS, &rp_t);
+                assert_eq(tio_load32(&rp_t, 12) & TIO_ECHO, TIO_ECHO, "...and does not touch the terminal (v1.8.1)");
                 assert_eq(tty_raw(master), 0 - 1, "tty_raw(master) refused while slave raw");
                 assert_eq(tty_cooked(), 0, "tty_cooked() restores the saved fd");
                 assert_eq(tty_cooked(), 0, "tty_cooked() again is a no-op");
@@ -613,7 +987,14 @@ fn main() {
                 syscall(SYS_IOCTL, slave, TCGETS, &nb_now);
                 assert_eq(load8(&nb_now + TIO_CC_BASE + TIO_VMIN), 0, "non-blocking raw: VMIN = 0");
                 assert_eq(load8(&nb_now + TIO_CC_BASE + TIO_VTIME), 0, "non-blocking raw: VTIME = 0");
-                assert_eq(tio_load32(&nb_now, 12) & TIO_ECHO, 0, "non-blocking raw: the raw mask applies (ECHO clear)");
+                var nb_want[60];
+                memcpy(&nb_want, &nb_snap, 60);
+                _tty_apply_raw_flags(&nb_want);
+                store8(&nb_want + TIO_CC_BASE + TIO_VMIN, 0);
+                var nb_off = 0;
+                nbi = 0;
+                while (nbi < 60) { if (load8(&nb_now + nbi) != load8(&nb_want + nbi)) { nb_off = nb_off + 1; } nbi = nbi + 1; }
+                assert_eq(nb_off, 0, "non-blocking raw: all of tty_raw's mask, VMIN apart");
                 if (load8(&nb_now + TIO_CC_BASE + TIO_VMIN) == 0) {
                     # Only safe because VMIN = 0 was just asserted — with
                     # VMIN = 1 this read would block rather than fail.
@@ -621,6 +1002,11 @@ fn main() {
                     assert_eq(sys_read(slave, &nb_b, 1), 0, "a read with nothing waiting returns 0 at once");
                 }
                 assert_eq(tty_raw_nonblock(master), 0 - 1, "a different fd is refused while the slot is held");
+                assert_eq(tty_echo_off(master), 0 - 1, "a different fd is refused in a different mode too (v1.8.1)");
+                assert_eq(tty_echo_off(slave), 0, "non-blocking raw switches to echo-off (v1.8.1)");
+                sys_ioctl(slave, TCGETS, &nb_now);
+                assert_eq(tio_load32(&nb_now, 12) & (TIO_ICANON | TIO_ECHO), TIO_ICANON, "...line editing on, echo off");
+                assert_eq(tty_raw_nonblock(slave), 0, "...and back");
                 assert_eq(tty_raw(slave), 0, "tty_raw on the same fd switches to blocking reads");
                 syscall(SYS_IOCTL, slave, TCGETS, &nb_now);
                 assert_eq(load8(&nb_now + TIO_CC_BASE + TIO_VMIN), 1, "...VMIN back to 1");
@@ -640,10 +1026,28 @@ fn main() {
                 test_group("pty.tcyr — tty_flush_input (v1.3.0)");
                 file_write(master, "abc\n", 4);
                 assert(_pty_wait_pending(slave) > 0, "fixture: typed input is waiting on the slave");
+                # Raw mode and back keeps it: only tty_flush_input and
+                # tty_echo_off discard (v1.8.1). Counted, never read, so a
+                # regression fails here and does not block.
+                tty_raw(slave);
+                assert_eq(_pty_pending(slave), 4, "tty_raw keeps what was typed ahead (v1.8.1)");
+                tty_cooked();
+                assert_eq(_pty_pending(slave), 4, "...and so does tty_cooked");
+                assert(tty_flush_input(slave + (1 << 32)) == 0 - 1 && _pty_pending(slave) == 4,
+                  "tty_flush_input(slave + 2^32) = -1, and slave's input still waits (v1.8.1)");
                 assert_eq(tty_flush_input(slave), 0, "tty_flush_input(slave) = 0");
                 assert_eq(_pty_pending(slave), 0, "nothing is waiting after the flush");
                 assert_eq(_tty_in_raw, 0, "the flush took no slot");
                 _pty_flush(master);                     # drop the echo of "abc"
+                # Output is untouched (v1.8.1). The master's side already
+                # holds the first 4095 bytes, out of any flush's reach, so
+                # only a longer output can lose some.
+                var bulk[6000];
+                memset(&bulk, 0x78, 6000);
+                file_write(slave, &bulk, 6000);
+                tty_flush_input(slave);
+                assert_eq(_pty_drain(master, &bulk, 6000, 1000), 6000,
+                  "output written before the flush all arrives (v1.8.1)");
 
                 # v1.3.0 — tty_echo_off: ECHO and ECHONL off, line editing on,
                 # pending input discarded, the same slot and restore.
@@ -660,12 +1064,25 @@ fn main() {
                 tio_store32(&eo_now, 12, tio_load32(&eo_now, 12) | _TIO_ECHONL);
                 sys_ioctl(slave, TCSETS, &eo_now);
                 sys_ioctl(slave, TCGETS, &eo_snap);
-                var eo_want = tio_load32(&eo_snap, 12) & ~(TIO_ECHO | _TIO_ECHONL);
-                file_write(master, "pw\n", 3);
-                assert(_pty_wait_pending(slave) > 0, "fixture: typeahead is waiting before the prompt");
-                _pty_flush(master);
+                # The harness's own number for the two bits, not the library's
+                # constants: a wrong constant would clear a wrong bit and be
+                # expected to (v1.8.1).
+                var eo_want = tio_load32(&eo_snap, 12) & ~PTY_ECHO_ECHONL;
+                # A paste of more than 4095 bytes (v1.8.1): the rest waits
+                # behind the line discipline, which the kernel refills from it
+                # as soon as only the line discipline is emptied. So look
+                # about 50 ms after the call: the drain of the paste's echo
+                # takes that long.
+                var eo_i = 64;                          # 65-byte lines: 63 of them are 4095
+                while (eo_i < 6000) { store8(&bulk + eo_i, 0x0A); eo_i = eo_i + 65; }
+                assert_eq(file_write(master, &bulk, 6000), 6000,
+                  "fixture: 6000 bytes of lines pasted before the prompt");
+                eo_i = 0;
+                while (_pty_pending(slave) < 4095 && eo_i < 1000) { _pty_nap(); eo_i = eo_i + 1; }
+                assert_eq(_pty_pending(slave), 4095, "fixture: the line discipline is full");
                 assert_eq(tty_echo_off(slave), 0, "tty_echo_off(slave) = 0");
-                assert_eq(_pty_pending(slave), 0, "the typeahead was discarded (TCSETSF)");
+                _pty_drain(master, &bulk, 6000, 50);
+                assert_eq(_pty_pending(slave), 0, "all of it was discarded, not only the first 4095 bytes");
                 sys_ioctl(slave, TCGETS, &eo_now);
                 assert_eq(tio_load32(&eo_now, 12), eo_want, "c_lflag is the cooked one minus ECHO and ECHONL");
                 assert_eq(tio_load32(&eo_now, 12) & TIO_ICANON, TIO_ICANON, "line editing stays on (ICANON)");
@@ -682,8 +1099,18 @@ fn main() {
                 var eo_echo[16];
                 assert_eq(_pty_drain(master, &eo_echo, 16, 30), 0, "the typed line is not echoed back");
                 var eo_line[16];
-                assert_eq(sys_read(slave, &eo_line, 16), 7, "the whole line is read, newline included");
+                var eo_got = 0;
+                if (_pty_pending(slave) > 0) { eo_got = sys_read(slave, &eo_line, 16); }   # never a blocking read
+                assert_eq(eo_got, 7, "the whole line is read, newline included");
+                # The documented repeat: 0, and a line typed since the first
+                # call is not discarded. Before a second prompt the caller
+                # flushes (v1.8.1).
+                file_write(master, "again\n", 6);
+                assert(_pty_wait_pending(slave) > 0, "fixture: a second line is waiting");
                 assert_eq(tty_echo_off(slave), 0, "a repeat on the same fd is a no-op success");
+                assert_eq(_pty_pending(slave), 6, "...that discards nothing (v1.8.1)");
+                tty_flush_input(slave);
+                assert_eq(_pty_pending(slave), 0, "tty_flush_input discards it while echo is off (v1.8.1)");
                 assert_eq(tty_echo_off(master), 0 - 1, "a different fd is refused while the slot is held");
                 assert_eq(tty_raw(slave), 0, "tty_raw on the same fd switches to raw");
                 sys_ioctl(slave, TCGETS, &eo_now);
@@ -722,7 +1149,7 @@ fn main() {
                     tty_close_signalfd(alias_dn + hi32, 0);
                     var dnb[8];
                     assert_eq(file_read(alias_dn, &dnb, 1), 0,
-                        "close_signalfd(alias_dn + 2^32) did not close the live alias_dn");
+                      "close_signalfd(alias_dn + 2^32) did not close the live alias_dn");
                     # A failed tty_raw leaves no state behind (documented):
                     # /dev/null is not a TTY, so TCGETS fails, and the slot
                     # stays free for the real terminal.
@@ -731,6 +1158,54 @@ fn main() {
                     assert_eq(tty_cooked(), 0, "tty_cooked() after the failed-raw check");
                     file_close(alias_dn);
                 }
+
+                # v1.8.1 — the save slot when TCSETS is what fails, and at the
+                # moment it is issued: see _pty_slot_child.
+                test_group("pty.tcyr — the slot around TCSETS (v1.8.1)");
+                signal_default(SIGCHLD);        # an inherited SIG_IGN would reap the child unseen
+                var sl_ttou = 1 << 21;          # and an inherited block would hide SIGTTOU (22)
+                sys_sigprocmask(SIG_UNBLOCK, &sl_ttou, 0);
+                var sl_pid = sys_fork();
+                if (sl_pid == 0) { sys_exit(_pty_slot_child(slave)); }
+                var sl_got = 8;
+                if (sl_pid > 0) { sl_got = _pty_reap(sl_pid, 4000); }
+                if (sl_got != 8) {
+                    assert_eq(sl_got & 1, 1, "the slot is taken before the terminal changes");
+                    assert_eq(sl_got & 2, 2, "...and again after, if a handler's tty_cooked() freed it in between");
+                    assert_eq(sl_got & 4, 4, "TCGETS works, TCSETS fails: tty_raw = -1 and the slot is free");
+                    assert_eq(sl_got & 16, 16, "a mode switch that fails leaves a slot the handler freed free");
+                    assert_eq(sl_got & 32, 32, "a tty_raw that fails leaves a raw mode its handler entered to tty_cooked()");
+                    assert_eq(sl_got & 64, 64, "a call restarted after its handler entered another mode records its own");
+                    assert_eq(sl_got & 128, 128, "the next tty_raw after a failed one enters raw mode, not a no-op 0");
+                } else {
+                    _pty_skip("fork or TIOCSCTTY blocked");
+                }
+                sys_ioctl(slave, TCSETS, &eo_orig);     # cooked, whatever the checks above found
+                var rc_got = 0;
+                var rc_pid = sys_fork();
+                if (rc_pid == 0) { sys_exit(_pty_race_child(slave)); }
+                if (rc_pid > 0) {
+                    rc_got = _pty_reap(rc_pid, 8000);
+                    assert_eq(rc_got & 2, 2, "fixture: a timer's handler left and entered modes 300 times");
+                    assert_eq(rc_got & 1, 1, "and each time the slot told the truth about the terminal");
+                    assert_eq(rc_got & 4, 4, "and tty_cooked() brought back every byte");
+                } else {
+                    _pty_skip("fork blocked");
+                }
+
+                # v1.8.1 — tty_forget on a live terminal issues no restore.
+                test_group("pty.tcyr — tty_forget leaves the terminal alone (v1.8.1)");
+                var fg_t[60];
+                tty_raw(slave);
+                tty_echo_off(slave);
+                tty_forget();
+                assert_eq(_tty_in_raw, 0, "tty_forget() frees a slot tty_echo_off holds");
+                tty_raw(slave);
+                tty_forget();
+                sys_ioctl(slave, TCGETS, &fg_t);
+                assert_eq(tio_load32(&fg_t, 12) & (TIO_ICANON | TIO_ECHO), 0,
+                  "the terminal is still raw after tty_forget()");
+                sys_ioctl(slave, TCSETS, &eo_orig);     # what tty_forget does not do
 
                 # Hangup — the documented permanent-failure path, run LAST
                 # because it closes the master. With the master gone,
@@ -825,11 +1300,11 @@ fn main() {
                 _pty_skip("RLIMIT_NOFILE squeeze did not force signalfd failure");
             } else {
                 assert_eq(fsfd, 0 - 1,
-                    "forced-failure open returns exactly -1, not a raw -errno");
+                  "forced-failure open returns exactly -1, not a raw -errno");
                 assert_eq(load64(&sig_after) & TTY_SIGMASK_WINCH, 0,
-                    "forced-failure open leaves no SIG_BLOCK residue");
+                  "forced-failure open leaves no SIG_BLOCK residue");
                 assert_eq(load64(&sig_after), load64(&sig_before),
-                    "thread signal mask is byte-identical to before the call");
+                  "thread signal mask is byte-identical to before the call");
             }
         } else {
             _pty_skip("prlimit64 set blocked — cannot force signalfd failure");
@@ -838,12 +1313,12 @@ fn main() {
         _pty_skip("prlimit64 get blocked — cannot force signalfd failure");
     }
 
-#endif
+    #endif
 
-#ifndef CYRIUS_TARGET_LINUX
+    #ifndef CYRIUS_TARGET_LINUX
     test_group("pty.tcyr — non-Linux");
     assert_eq(1, 1, "pty harness is Linux-only — skipped on this target");
-#endif
+    #endif
 
     return assert_summary();
 }

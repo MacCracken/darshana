@@ -47,7 +47,11 @@ both stay -1, the answer that is true there.
 
 **Echo-off flushes, as on Linux.** `tty_echo_off` issues `CM_NOECHO | CM_FLUSH`
 in one call, agnos's TCSETSF, so keys typed before the prompt cannot become the
-secret: the Linux peer's documented behaviour.
+secret: the Linux peer's documented behaviour. (Two calls since 1.8.1. agnos ends
+the mode with whichever process set the bit last, so setting a bit that another
+program had already set took it over, and that program's echo came back when this
+one exited. It flushes first, which answers the mode as it is after any wait, and
+sets the bit only if it is clear.)
 
 **One slot, with Linux's rules.** `tty_echo_off` takes the single save slot. A
 different fd while it is held is refused, even another fd on the console; the
@@ -105,7 +109,10 @@ it is a release step, like the Raspberry Pi run, and not a CI gate. (Since
 - Some of it rests on reading, not running. The old-kernel fallback needs a
   kernel older than 1.57.13, and the flush itself (for echo-off and for
   `tty_flush_input`) needs typed keys to discard; the live suite reaches
-  neither. A planted defect in each survives every suite.
+  neither. A planted defect in each survives every suite. (Since 1.8.1 the live
+  suite types keys on a USB keyboard, and runs the fallback's answers through the
+  cached probe; a planted defect in each fails it. A real kernel older than
+  1.57.13 is still not run.)
 - Under today's mirshi the arms keep their 1.4.0 answers until mirshi learns
   the two calls, and print one `mirshi: ENOSYS agnos#110` line per process.
 

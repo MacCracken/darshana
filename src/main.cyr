@@ -1,7 +1,7 @@
 # darshana — library entry. Re-exports the four domain modules so
 # consumers (smoke.cyr, tests/darshana.tcyr) can pull the whole API
 # surface via a single include. `cyrius distlib` reads [lib].modules
-# from cyrius.cyml directly and bundles termios/ansi/cursor into
+# from cyrius.cyml directly and bundles the same four modules into
 # dist/darshana.cyr — this file is not part of the dist bundle.
 #
 # Public surface: the authoritative list is `scripts/smoke.sh`
@@ -13,6 +13,7 @@
 #   termios.cyr  — termios raw/cooked, winsize, isatty, signalfd, TIO_*
 #   ansi.cyr     — alt-screen / clear / cursor-visibility / SGR color
 #   cursor.cyr   — tty_dec_buf (decimal formatter), cursor positioning
+#   sanitize.cyr — making untrusted bytes safe for the terminal
 #
 # Naming + return conventions for the whole public surface are stated at
 # the top of `src/termios.cyr`. They live there rather than here because

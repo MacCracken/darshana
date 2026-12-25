@@ -1,7 +1,8 @@
 # darshana test suite — the pure-function surface: termios flag math,
 # decimal formatting, the `_buf` composers and their rejection paths,
-# plus opportunistic live-fd probes on fd 0 (skip-clean when the
-# runner has no controlling TTY).
+# plus the calls that need no terminal: the signalfd ones, and what each
+# fd check refuses. Nothing here depends on what fd 0 is, so the total is
+# the same from a terminal and from CI (v1.8.1).
 #
 # The syscall-touching and escape-emitting surface is covered
 # deterministically by tests/pty.tcyr (v0.6.0), which manufactures its
@@ -47,8 +48,6 @@ fn _buf_case(name, buf, n, want, wl) {
     return 0;
 }
 
-# v1.2.0 — one tty_sanitize_buf case: sanitize `in` (len `il`) and require
-# exactly `want` (len `wl`) back.
 # v1.4.0: copy cstr `src` into a buffer, strip it with `final`, and assert
 # that exactly cstr `want` is kept, `held` bytes are held, and the held
 # bytes — the input's last `held` — sit right after the kept ones.
@@ -72,6 +71,8 @@ fn _strip_case(name, src, final, want, held) {
     return 0;
 }
 
+# v1.2.0 — one tty_sanitize_buf case: sanitize `in_s` (len `il`) and require
+# exactly `want` (len `wl`) back.
 fn _san_case(name, in_s, il, mode, keep, want, wl) {
     var out[64];
     var n = tty_sanitize_buf(&out, 0, in_s, il, mode, keep);
@@ -84,6 +85,149 @@ fn _san_case(name, in_s, il, mode, keep, want, wl) {
     }
     assert(ok, name);
     return 0;
+}
+
+# v1.8.1 — the byte `c` at offset `at` of a 20-byte text of 'a': 0 if
+# tty_sanitize_buf gives that text back with `c` decided on its own, writing
+# nothing past byte 20, and tty_has_ctl answers whether it changed; else 1.
+fn _byte_case(c, at, mode, keep) {
+    var src[24];
+    var out[24];
+    var i = 0;
+    while (i < 24) { store8(&src + i, 97); store8(&out + i, 0); i = i + 1; }
+    store8(&src + at, c);
+    var want = 63;                                       # '?'
+    if (c >= 0x20 && c < 0x7F) { want = c; }
+    if (c == 9 && keep == TTY_KEEP_TAB) { want = c; }
+    if (c >= 0xA0 && mode == TTY_SANITIZE_LATIN1) { want = c; }
+    if (tty_sanitize_buf(&out, 0, &src, 20, mode, keep) != 20) { return 1; }
+    i = 0;
+    while (i < 24) {
+        var w = 97;
+        if (i == at) { w = want; }
+        if (i >= 20) { w = 0; }
+        if (load8(&out + i) != w) { return 1; }
+        i = i + 1;
+    }
+    var changed = 0;
+    if (want != c) { changed = 1; }
+    if (tty_has_ctl(&src, 20, mode, keep) != changed) { return 1; }
+    return 0;
+}
+
+# Byte `i` of a clean text: 'a' (fill 0), or U+00FF over and over (fill 1),
+# whose two bytes are both above any C1.
+fn _char_fill(fill, i) {
+    if (fill == 0) { return 97; }
+    if ((i & 1) == 0) { return 0xC3; }
+    return 0xBF;
+}
+
+# v1.8.1 — the `cl`-byte character `ch` at offset `at` of such a text, with ten
+# bytes after it, or with `len` cutting it short after `k` < `cl` of its bytes
+# (the rest are still there to be read by mistake). `c1` says it is an encoded
+# C1. 0 if tty_sanitize_buf and tty_has_ctl both decide it right, else 1.
+fn _char_case(ch, cl, c1, at, fill, k) {
+    var text[64];
+    var out[64];
+    var want[64];
+    var src = &text + 16;                                # clean text before it, too
+    var i = 0;
+    while (i < 16 + at) { store8(&text + i, _char_fill(fill, i)); i = i + 1; }
+    memcpy(src + at, ch, cl);
+    i = 0;
+    while (i < 10) { store8(src + at + cl + i, _char_fill(fill, i)); i = i + 1; }
+    memcpy(&want, src, at + cl + 10);
+    var len = at + cl + 10;
+    var wl = len;
+    if (k < cl) {
+        len = at + k;                                    # malformed: one '?' a byte
+        wl = len;
+        memset(&want + at, 63, k);
+    }
+    if (k == cl && c1 == 1) {
+        store8(&want + at, 63);                          # one '?' for the two bytes
+        memcpy(&want + at + 1, src + at + cl, 10);
+        wl = len - 1;
+    }
+    var ctl = 0;
+    if (k < cl || c1 == 1) { ctl = 1; }
+    if (tty_has_ctl(src, len, TTY_SANITIZE_UTF8, 0) != ctl) { return 1; }
+    var to = &out;                                       # into another buffer, then in place
+    var pass = 0;
+    while (pass < 2) {
+        if (tty_sanitize_buf(to, 0, src, len, TTY_SANITIZE_UTF8, 0) != wl) { return 1; }
+        i = 0;
+        while (i < wl) { if (load8(to + i) != load8(&want + i)) { return 1; } i = i + 1; }
+        to = src;
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+# v1.8.1 — `n` bytes of text ending in the `k` bytes at `tail`, placed so that
+# the byte after the last one cannot be read, through everything that reads a
+# caller's bytes. Results are not looked at: reading on is fatal.
+fn _edge_case(edge, n, tail, k) {
+    var out[64];
+    var hv[8];
+    var p = edge - n;
+    memset(p, 97, n - k);
+    memcpy(edge - k, tail, k);
+    tty_has_ctl(p, n, TTY_SANITIZE_UTF8, 0);
+    tty_has_ctl(p, n, TTY_SANITIZE_LATIN1, 0);
+    tty_sanitize_buf(&out, 0, p, n, TTY_SANITIZE_UTF8, 0);
+    tty_sanitize_buf(&out, 0, p, n, TTY_SANITIZE_LATIN1, 0);
+    tty_clipboard_buf(&out, 0, p, n);
+    var s = 0;
+    while (s < n) { tty_sgr_len(p, s, n, 128); s = s + 1; }
+    # The strip works in place, so it gets fresh bytes each time: `final` 0
+    # and 1, alone and behind an SGR, which is what starts it moving text.
+    var v = 0;
+    while (v < 4) {
+        memset(p, 97, n - k);
+        memcpy(edge - k, tail, k);
+        if (v >= 2 && n - k >= 3) { memcpy(p, "\x1b[m", 3); }
+        tty_sgr_strip_buf(p, n, v & 1, &hv);
+        v = v + 1;
+    }
+    return 0;
+}
+
+# Every length to 24 with every UTF-8 lead cut short and every open SGR.
+fn _edge_run(edge) {
+    var tail[8];
+    var n = 0;
+    while (n <= 24) {
+        _edge_case(edge, n, "", 0);
+        var k = 1;
+        while (k <= 3 && k <= n) {
+            _edge_case(edge, n, "\x1b[3", k);
+            var c = 0xC2;
+            if (k == 2) { c = 0xE0; }
+            if (k == 3) { c = 0xF0; }
+            while (c <= 0xF4) {
+                store32(&tail, 0x808000 + c);            # the lead, 80, 80
+                if (c == 0xE0) { store8(&tail + 1, 0xA0); }
+                if (c == 0xF0) { store8(&tail + 1, 0x90); }
+                _edge_case(edge, n, &tail, k);
+                c = c + 1;
+            }
+            k = k + 1;
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+# v1.8.1 — tty_read_signal on a pipe holding `n` bytes that start with the u32
+# `first`, like a signalfd record, and go on as text.
+fn _read_sig(fds, first, n) {
+    var rec[128];
+    memset(&rec, 65, 128);
+    tio_store32(&rec, 0, first);
+    sys_write(tio_load32(fds, 4), &rec, n);
+    return tty_read_signal(tio_load32(fds, 0));
 }
 
 fn main() {
@@ -251,6 +395,7 @@ fn main() {
     # haven't accidentally bumped it.
     test_group("termios.cyr — TIOCGWINSZ");
     assert_eq(TIOCGWINSZ, 0x5413, "TIOCGWINSZ kernel ABI value");
+    assert_eq(_tty_vt_req, 0x4B33, "_tty_vt_req is KDGKBTYPE, as in kd.h (v1.8.1)");
 
     # ----- v0.7.0 — TIO_BUF_SIZE drift guard -------------------------
     # TIO_BUF_SIZE must stay 60: src/termios.cyr hard-codes the literal
@@ -540,48 +685,6 @@ fn main() {
         file_close(devnull);
     }
 
-    # ----- v0.5.0 — live-fd coverage (skip-when-not-a-TTY) -----------
-    # The v0.3.0 syscall-touching surface (`tty_winsize`,
-    # `tty_open_signalfd`) had no in-repo coverage at v0.4.x — only
-    # the kernel-ABI constants were asserted. These tests exercise
-    # the syscalls themselves *when* the host has the right context,
-    # and skip cleanly when it doesn't (CI workers without a
-    # controlling TTY, seccomp sandboxes, etc.). The success path is
-    # informative; the skip path is silent — neither produces a
-    # spurious failure on a machine that can't run the assertion.
-
-    # tty_winsize against fd 0. If stdin is a TTY (interactive shell,
-    # `cyrius test` invoked from a terminal) tty_winsize returns 0
-    # and writes plausible (>0) dimensions. If stdin is piped or
-    # redirected (CI, `cyrius test < /dev/null`, etc.) it returns -1
-    # and we skip the assertions without faking a pass.
-    test_group("termios.cyr — tty_winsize (live)");
-    var ws_rows = 0;
-    var ws_cols = 0;
-    var ws_rc = tty_winsize(0, &ws_rows, &ws_cols);
-    if (ws_rc == 0) {
-        assert(ws_rows > 0, "live TTY: rows > 0");
-        assert(ws_cols > 0, "live TTY: cols > 0");
-        # v1.7.0 — the pixel read sees the same grid.
-        var ws_pr = 0;
-        var ws_pc = 0;
-        var ws_px = 0;
-        var ws_py = 0;
-        assert_eq(tty_winsize_px(0, &ws_pr, &ws_pc, &ws_px, &ws_py), 0, "live TTY: tty_winsize_px answers");
-        assert_eq(ws_pr * 100000 + ws_pc, ws_rows * 100000 + ws_cols, "live TTY: ...with tty_winsize's rows and cols");
-    }
-    # else: stdin is not a TTY in this run — covered by the kernel-ABI
-    # const assertion above (TIOCGWINSZ = 0x5413) plus consumer-side
-    # PTY smoke. No assertion here to keep the suite green in CI.
-
-    # tty_open_signalfd with the WINCH mask. WINCH was chosen over
-    # EXIT to avoid blocking SIGINT/SIGTERM on the test process: if
-    # the test hangs for any reason, a developer's ctrl-C still
-    # delivers. Blocking SIGWINCH for the duration of the test
-    # process is harmless — we're not running a render loop.
-    # tty_close_signalfd then closes the fd AND unblocks SIGWINCH, so
-    # (v0.7.0) the block no longer persists past this test — exercising
-    # the teardown counterpart on the live path.
     # ----- _buf family — negative `pos` is rejected, not laundered ---
     #
     # v0.9.3. The `_buf` composers are documented (src/main.cyr) as a
@@ -644,10 +747,25 @@ fn main() {
     assert_eq(tty_move(0, 1), 0 - 1, "tty_move still rejects row 0");
     assert_eq(tty_move(1, 65536), 0 - 1, "tty_move still rejects col 65536");
 
+    # ----- v0.5.0 — a live signalfd ----------------------------------
+    # With the WINCH mask. WINCH was chosen over EXIT to avoid blocking
+    # SIGINT/SIGTERM on the test process: if the test hangs for any
+    # reason, a developer's ctrl-C still delivers. Blocking SIGWINCH for
+    # the duration of the test process is harmless — we're not running a
+    # render loop.
+    # tty_close_signalfd then closes the fd AND unblocks SIGWINCH, so
+    # (v0.7.0) the block no longer persists past this test — exercising
+    # the teardown counterpart on the live path.
+    #
+    # tty_winsize was probed here too, on fd 0 when that was a terminal.
+    # tests/pty.tcyr reads it from a pty it sizes itself: an unsized one
+    # answers 0 x 0, which is right and failed here (v1.8.1).
     test_group("termios.cyr — tty_open/close_signalfd (live)");
     var sfd = tty_open_signalfd(TTY_SIGMASK_WINCH);
     if (sfd >= 0) {
         assert(sfd >= 0, "signalfd opened (fd ≥ 0)");
+        assert_eq(sys_fcntl(sfd, F_GETFD, 0), FD_CLOEXEC, "and it is close-on-exec (FD_CLOEXEC)");
+        assert_eq(sys_fcntl(sfd, 3, 0) & 0x800, 0, "and blocking: fd_set_nonblocking is the caller's");   # F_GETFL, O_NONBLOCK
         # Teardown counterpart: closes the fd and restores the signal
         # mask (returns 0 on success). Don't leak the fd or the block
         # into the remainder of the suite.
@@ -676,7 +794,6 @@ fn main() {
     # sandbox / seccomp policy / very old kernel, or when the process
     # is at its fd ceiling. Consumer integration (chakshu's M2
     # signalfd-driven exit + SIGWINCH loop) covers the success path.
-
 
     # ================================================================
     # v1.0.2 — frozen constant VALUES (ADR 0003)
@@ -863,6 +980,21 @@ fn main() {
             "close unblocks the mask it was given");
     }
 
+    # v1.8.1 — the documented pair, an EXIT signalfd and a WINCH one. A
+    # second open or close that touched the first one's signals would leave
+    # it deaf, and the next SIGTERM would end the program before its teardown.
+    test_group("v1.8.1 — two live signalfds, disjoint masks");
+    var tw_both = TTY_SIGMASK_EXIT | TTY_SIGMASK_WINCH;
+    var tw_m[8];
+    var tw_a = tty_open_signalfd(TTY_SIGMASK_EXIT);
+    var tw_b = tty_open_signalfd(TTY_SIGMASK_WINCH);
+    sys_sigprocmask(SIG_BLOCK, 0, &tw_m);
+    assert_eq(load64(&tw_m) & tw_both, tw_both, "the second open keeps the first one's block");
+    tty_close_signalfd(tw_b, TTY_SIGMASK_WINCH);
+    sys_sigprocmask(SIG_BLOCK, 0, &tw_m);
+    assert_eq(load64(&tw_m) & tw_both, TTY_SIGMASK_EXIT, "closing the second lifts its own block and no other");
+    tty_close_signalfd(tw_a, TTY_SIGMASK_EXIT);
+
     # v1.1.4 — WHY tty_close_signalfd belongs LAST in a teardown. Closing
     # the fd does not discard a signal that arrived but was never read: it
     # stays pending, and the unblock delivers it with its default action.
@@ -890,8 +1022,6 @@ fn main() {
         println("  SKIP: signalfd unavailable — pending-delivery check not run");
     }
 
-    # v1.2.0 — tty_read_signal: the signal number, 0 when nothing is
-    # pending on a non-blocking fd, -1 for anything that is not a signalfd.
     test_group("v1.2.0 — tty_sanitize_buf");
     var U = TTY_SANITIZE_UTF8;
     var L = TTY_SANITIZE_LATIN1;
@@ -935,9 +1065,10 @@ fn main() {
     assert_eq(tty_sanitize_buf(&sn_ip, 0, &sn_ip, 4, U, 0), 3, "in place: encoded C1 shrinks the text by one");
     assert_eq(load8(&sn_ip + 1) * 256 + load8(&sn_ip + 2), 0x3f62, "in place: 'a?b'");
 
+    # v1.2.0 — tty_read_signal: the signal number, 0 when nothing is
+    # pending on a non-blocking fd, -1 for anything else.
     test_group("v1.2.0 — tty_read_signal");
     assert_eq(tty_read_signal(0 - 1), 0 - 1, "read_signal(-1) = -1");
-    assert_eq(tty_read_signal(1 << 32), 0 - 1, "read_signal(2^32) = -1 (out of range)");
     var rs_dn = sys_open("/dev/null", 2, 0);
     if (rs_dn >= 0) {
         assert_eq(tty_read_signal(rs_dn), 0 - 1, "a non-signalfd (/dev/null) = -1, not 0");
@@ -948,11 +1079,31 @@ fn main() {
         assert(fd_set_nonblocking(rs_fd) >= 0, "the signalfd can be made non-blocking");
         assert_eq(tty_read_signal(rs_fd), 0, "nothing pending → 0");
         sys_kill(sys_getpid(), 28);
+        # The kernel would read the low 32 bits, this same fd (v1.8.1: through
+        # 1.8.0 this asked 2^32 alone, fd 0, which /dev/null fails anyway).
+        assert_eq(tty_read_signal(rs_fd + (1 << 32)), 0 - 1, "read_signal(that fd + 2^32) = -1 (out of range)");
         assert_eq(tty_read_signal(rs_fd), 28, "a raised SIGWINCH reads as 28");
         assert_eq(tty_read_signal(rs_fd), 0, "consumed — nothing pending again");
         tty_close_signalfd(rs_fd, TTY_SIGMASK_WINCH);
+        assert_eq(tty_read_signal(rs_fd), 0 - 1, "a closed fd is -1, not 0: a poll loop would spin on 0");
     } else {
         println("  SKIP: signalfd unavailable — tty_read_signal not exercised");
+    }
+
+    # v1.8.1 — a descriptor that is not a signalfd and has bytes to give.
+    test_group("v1.8.1 — tty_read_signal on something else");
+    var rz_fd = sys_open("/dev/zero", 0, 0);
+    assert_eq(tty_read_signal(rz_fd), 0 - 1, "/dev/zero is -1, not 0 (nothing pending)");
+    var rs_p[8];
+    if (sys_pipe(&rs_p) == 0) {
+        fd_set_nonblocking(tio_load32(&rs_p, 0));
+        assert_eq(_read_sig(&rs_p, 0x41414141, 128), 0 - 1, "128 bytes of text are -1, not their first four");
+        assert_eq(_read_sig(&rs_p, 28, 127), 0 - 1, "a short read is -1, whatever it starts with");
+        assert_eq(_read_sig(&rs_p, 65, 128), 0 - 1, "65 is no signal: -1");
+        var rs_ends = _read_sig(&rs_p, 1, 128) * 100 + _read_sig(&rs_p, 64, 128);
+        assert_eq(rs_ends, 164, "1 and 64 are the ends of the range");
+        sys_close(tio_load32(&rs_p, 0));
+        sys_close(tio_load32(&rs_p, 4));
     }
 
     test_group("v1.3.0 — constant values");
@@ -993,6 +1144,7 @@ fn main() {
     assert_eq(tty_sgr_list_buf(&ob, 0, &codes, 17), 0 - 1, "tty_sgr_list_buf rejects n = 17");
     store64(&codes + 8, 1000);
     assert_eq(tty_sgr_list_buf(&ob, 0, &codes, 3), 0 - 1, "tty_sgr_list_buf rejects a code above 999");
+    assert_eq(tty_sgr_list_buf(&ob, 0, &codes, 1), 4, "tty_sgr_list_buf does not read codes[n]");
     _buf_case("tty_title_buf", &ob, tty_title_buf(&ob, 0, "hi", 2), "\x1b]0;hi\x07", 7);
     _buf_case("tty_title_buf: a BEL or ESC cannot end the title early", &ob, tty_title_buf(&ob, 0, "a\x07b\x1b]0;x", 8), "\x1b]0;a?b?]0;x\x07", 13);
     assert_eq(tty_title_buf(&ob, 0, "x", 0 - 1), 0 - 1, "tty_title_buf rejects len < 0");
@@ -1019,6 +1171,51 @@ fn main() {
     assert_eq(tty_has_ctl("\xe9", 1, TTY_SANITIZE_LATIN1, 0), 0, "0xE9 is text in Latin-1 mode");
     assert_eq(tty_has_ctl("x", 0 - 1, TTY_SANITIZE_UTF8, 0), 0 - 1, "len < 0 is -1");
     assert_eq(tty_has_ctl("x", 1, 2, 0), 0 - 1, "an unknown mode is -1");
+
+    # v1.8.1 — both take plain text eight bytes at a time, so a byte's place in
+    # its word counts, and so does the text around it.
+    test_group("v1.8.1 — tty_sanitize_buf / tty_has_ctl in longer text");
+    var lt_bad = 0;
+    var lt_c = 0;
+    while (lt_c < 256) {
+        var lt_at = 0;
+        while (lt_at < 20) {
+            lt_bad = lt_bad + _byte_case(lt_c, lt_at, U, 0) + _byte_case(lt_c, lt_at, U, TTY_KEEP_TAB);
+            lt_bad = lt_bad + _byte_case(lt_c, lt_at, L, 0) + _byte_case(lt_c, lt_at, L, TTY_KEEP_TAB);
+            lt_at = lt_at + 1;
+        }
+        lt_c = lt_c + 1;
+    }
+    assert_eq(lt_bad, 0, "each byte value, anywhere in 20 bytes, is decided on its own");
+    lt_bad = 0;
+    var ch_i = 0;
+    while (ch_i < 24) {
+        var ch_at = ch_i % 12;
+        var ch_f = ch_i / 12;
+        if (ch_f == 1) { ch_at = ch_at * 2; }            # between two-byte characters
+        var ch_k = 1;
+        while (ch_k <= 4) {
+            if (ch_k <= 2) {
+                lt_bad = lt_bad + _char_case("\xc2\x80", 2, 1, ch_at, ch_f, ch_k);
+                lt_bad = lt_bad + _char_case("\xc2\x9f", 2, 1, ch_at, ch_f, ch_k);
+                lt_bad = lt_bad + _char_case("\xc2\xa0", 2, 0, ch_at, ch_f, ch_k);
+                lt_bad = lt_bad + _char_case("\xc3\xa9", 2, 0, ch_at, ch_f, ch_k);
+            }
+            if (ch_k <= 3) { lt_bad = lt_bad + _char_case("\xe2\x82\xac", 3, 0, ch_at, ch_f, ch_k); }
+            lt_bad = lt_bad + _char_case("\xf0\x9f\x98\x80", 4, 0, ch_at, ch_f, ch_k);
+            ch_k = ch_k + 1;
+        }
+        ch_i = ch_i + 1;
+    }
+    assert_eq(lt_bad, 0, "a character or an encoded C1, anywhere, whole or cut off by len, too");
+    # And however long the text is.
+    var lt_n = 100000;
+    var lt_p = alloc(lt_n);
+    memset(lt_p, 97, lt_n);
+    store8(lt_p + lt_n - 1, 27);
+    assert_eq(tty_has_ctl(lt_p, lt_n, U, 0), 1, "an ESC after 99,999 bytes is found");
+    tty_sanitize_buf(lt_p, 0, lt_p, lt_n, U, 0);
+    assert_eq(load8(lt_p + lt_n - 1), 63, "...and neutralized");
 
     test_group("v1.3.0 — rejected before anything is written");
     assert_eq(tty_scroll_region(0, 5), 0 - 1, "tty_scroll_region rejects top 0");
@@ -1127,6 +1324,23 @@ fn main() {
     assert_eq(load8(&sb), 65, "a rejection does not write buf");
     assert_eq(tty_sgr_strip_buf(&sb, 0, 0, &sb_h), 0, "empty input keeps 0 bytes");
     assert_eq(load64(&sb_h), 0, "and stores a held count of 0");
+
+    # v1.8.1 — nothing reads past the bytes it was given: text that ends where
+    # a mapping does would crash its reader. The input sits against a page with
+    # no access (64 KiB, the largest page an aarch64 kernel has), in a child, so
+    # that a read past it fails this one assertion and not the suite.
+    test_group("v1.8.1 — no read past src + len");
+    signal_default(SIGCHLD);                             # an inherited SIG_IGN would reap it unseen
+    var eg_st = 255;                                     # until the child has run
+    var eg_edge = mmap_anon(131072) + 65536;
+    cyr_mprotect(eg_edge, 65536, 0);
+    if (sys_read(rz_fd, eg_edge - 1, 1) == 1 && sys_read(rz_fd, eg_edge, 1) < 0) {   # EFAULT: it is closed
+        var eg_pid = sys_fork();
+        if (eg_pid == 0) { _edge_run(eg_edge); sys_exit_group(0); }
+        sys_waitpid(eg_pid, &eg_st, 0);
+    }
+    assert_eq(eg_st, 0, "no input is read past its last byte (11 or 139: SIGSEGV)");
+    file_close(rz_fd);
 
     # v1.6.0 — on Linux `tty_isatty` asks TIOCGWINSZ of the fd itself, so
     # its answer is always about the fd (ADR 0008). The AGNOS answers are

@@ -4,6 +4,146 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.8.1] — 2026-12-24
+
+A patch: **a P(-1) hardening pass over the whole library.** Five audits (the
+Linux arm, the AGNOS arm, the pure functions, the gates, and the docs with
+performance and refactoring) gave 77 findings, listed with their outcome in
+[`docs/audit/2026-12-24-audit.md`](docs/audit/2026-12-24-audit.md). No symbol is
+added, and a build needs the same toolchain as for 1.8.0. Every emitted byte is the
+same (all 20 digests unchanged), except that `tty_title` sends none to the Linux
+console. Each fix below makes the code do what its
+docstring already said.
+
+### Fixed — Linux
+
+- **⚠ A window title could run a control sequence on the Linux console.** That
+  console reads the inside of an OSC as raw bytes, so a character whose UTF-8 holds
+  byte 0x9B (`ś`, `Л`, some emoji) ends the title and starts a CSI. On a real
+  console, one title printed "Password for root:" over the program's own line and
+  another cleared the screen. `tty_title` sends nothing now when fd 1 is a virtual
+  console, which has no title to set, and answers 0
+  ([ADR 0011](docs/adr/0011-no-title-on-the-linux-console.md), owner decision). It
+  costs one ioctl per title. It cannot see a console behind ssh or script(1), and
+  `tty_title_buf` only fills a buffer: with those, check for `TERM=linux`.
+- **`tty_echo_off` left typed-ahead input in place when more than 4095 bytes were
+  waiting**, and the next read at the prompt returned it as the secret. `TCSETSF`
+  empties only the line discipline's buffer, which the kernel refills at once
+  from the bytes queued behind it. It issues `TCFLSH` first now, which discards
+  both. Measured on a pty: 12,600 bytes pasted left 4,095, six runs of six; now 0.
+- **A signal handler could leave the terminal impossible to restore.** `tty_raw`
+  recorded the save slot after it changed the terminal, so a handler's
+  `tty_cooked()` that ran in between found nothing to restore; and a handler that
+  entered a mode itself, as after a stop and `fg`, could have the raw state saved
+  as the cooked one. The slot is taken first now, and given back if the change
+  fails. If a handler entered or left a mode in the middle and returned, the change
+  is made again, so that when a call answers 0 the terminal and the slot agree.
+  Measured with a timer whose handler does each of these, 400,000 rounds:
+  `tty_cooked()` afterwards failed to restore the terminal 10,113 times; now 0.
+- **`tty_read_signal` answered -1 only for descriptors that gave a short read.**
+  A file, a pipe or a raw terminal with 128 bytes to read answered with its own
+  first four as a signal number. A number outside 1 to 64 is -1 now. The bytes
+  are still consumed; read(2) offers no exact test, and the docstring says so.
+
+### Fixed — AGNOS
+
+- **`tty_read_signal` on a descriptor that is not a signalfd** took its bytes and
+  answered with them: a fired timerfd read as SIGHUP. It asks `fd_kind#111` first
+  now, answers -1, and reads nothing (agnos 1.57.13 and later).
+- **`tty_echo_off` took the console's mode over from a program that already had the
+  echo off.** agnos clears the mode when its holder dies and makes whoever sets
+  the bit last the holder, so when an inner program exited, the echo came back
+  under the outer one. It leaves the bit alone now when it is already set, and flushes
+  first, so that it looks after any wait for another reader's line.
+
+### Changed
+
+- **`tty_sanitize_buf`, `tty_has_ctl` and `tty_sgr_strip_buf` take plain text eight
+  bytes at a time**, with identical output: 200,000 rounds of random input against
+  the 1.8.0 code, plus 42 million UTF-8 cases, on x86_64 and under qemu-aarch64.
+  In instructions per call on 4 KB, 1.8.0 → 1.8.1:
+
+  | | 1.8.0 | 1.8.1 | |
+  |---|---:|---:|---:|
+  | `tty_sanitize_buf`, ASCII | 147,555 | 28,805 | -80% |
+  | `tty_sanitize_buf`, French | 184,967 | 128,867 | -30% |
+  | `tty_sanitize_buf`, a three-byte character and an ASCII one, repeated | 317,531 | 286,811 | -10% |
+  | `tty_has_ctl`, ASCII | 110,665 | 24,175 | -78% |
+  | `tty_sgr_strip_buf`, no escapes | 77,920 | 20,074 | -74% |
+  | `tty_sgr_strip_buf`, an SGR every 16 bytes | 152,684 | 114,356 | -25% |
+
+  Text with a control or accented byte in every eight costs up to 31% more. The
+  composers are unchanged.
+- **One copy of `tty_open_signalfd`, `tty_close_signalfd` and `tty_forget`.** The
+  Linux and AGNOS arms each carried their own, the same but for one fd check, which
+  AGNOS now takes from Linux, so each fix had to be written twice (v0.9.3, v1.0.2).
+
+### Documented
+
+- What the docstrings left out: a repeat of `tty_raw` or `tty_echo_off` does
+  nothing at all, so flush before a second password prompt; the mode calls stop a
+  background process (SIGTTOU), and `tty_echo_off` and `tty_flush_input` discard the
+  foreground program's typeahead past the first 4095 bytes from there; Ctrl-C and
+  Ctrl-\ still work at an echo-off prompt; a read can answer 0 after a hangup; an
+  AGNOS flush can wait for another reader; the agnos console cuts an OSC at 4096
+  bytes; stripping SGR is one pass; and `tty_close_signalfd` may be called once per
+  fd.
+- `docs/examples/raw_loop.cyr` said every teardown step could be repeated, which
+  was wrong for that last one. It asks for the size of fd 1, draws at 24 × 80 on a
+  terminal nobody sized, and takes `SYS_POLL` from the stdlib.
+- ADR 0002 gains two hazards, SIGTTOU from the background and the signal keys at an
+  echo-off prompt, and notes that the handler gap is closed. ADR 0007 gains the
+  AGNOS change.
+
+### Tests
+
+The audit planted defects and counted what nothing caught. Every one named here
+now fails a suite.
+
+- unit 446 → **463**: every byte value and every kind of character at every offset
+  of a sanitizer word, in place too; no read past `len`, against a page with no
+  access; an ESC after 99,999 plain bytes; a signalfd that is close-on-exec and
+  blocking; two signalfds at once; `tty_read_signal` on what is not a
+  signalfd. The total no longer depends on what stdin is.
+- pty 139 → **183**: **the terminal as fd 0**, the one every consumer uses and no
+  test did (a build that refused it passed all 16 gates); the one-slot rule across
+  modes, not only within one; all of `tty_raw_nonblock`'s mask; a 6,000-byte paste
+  before a prompt; typeahead kept by `tty_raw` and `tty_cooked`; signal handlers
+  that leave or enter a mode before, during and after TCSETS; that five emitters
+  write once, and where `tty_clipboard_set` splits; `tty_forget` on a live terminal; a title sent to a
+  pty, and withheld when the pty stands in for a console.
+- identity 33, the same digests: strips with `final` 0 are held to the reference
+  too, inside a guard region that shows a stray write.
+- agnos 49 → **51**; agnos-live 129 → **154**. The live suite types keys now, on a
+  USB keyboard QEMU drives, so the discard before a password prompt is tested on
+  AGNOS for the first time. It also runs a child with its own prompt, a program
+  caught partway through a hidden line, and the answers of a kernel before 1.57.13.
+
+### Changed — tooling
+
+- **New `programs/surface.cyr`** names all 58 functions with their arguments and
+  all 62 constants. The smoke-binary, agnos and aarch64 gates compile it, so a
+  changed argument count or a missing AGNOS peer fails. ADR 0003 freezes arity, and
+  nothing had checked it.
+- `scripts/smoke.sh` reads `const` as well as `var` and refuses what it cannot
+  read (`enum`, typed arrays); every public name must be in ADR 0003.
+- `scripts/syscall-audit.sh` accounts for every name given to `syscall(`, however it
+  was declared, and refuses `asm` in `src/` and the examples.
+  `scripts/platform-gate.sh` refuses a public function in one platform's arm alone.
+- The examples gate requires the terminal to see each mode set and then undone, and
+  its `stty` settings to be the same after as before. It ends the example by a key
+  and by a SIGTERM, and checks that the SIGTERM was sent. It had reported "TTY path
+  ok" for a program that never entered its loop.
+- The lint gate fails when the linter does, covers `programs/` and the examples, and
+  runs `cyrius fmt --check`. The docs gate refuses a commented-out or conditional CI
+  step, a test file no script runs, and a stale tag in the example or the guide.
+- `scripts/agnos-live.sh` builds this tree whatever directory it is called from, ends
+  its QEMU when it is stopped, and fails on a compiler warning, whose format it had
+  wrong.
+- `release.yml` verifies `SHA256SUMS` against the files before it publishes them; it
+  could publish an empty one. Comments in both workflows no longer say that the
+  toolchain's Ed25519 signature is checked: on a fresh runner it is not.
+
 ## [1.8.0] — 2026-12-24
 
 A minor: **on AGNOS, `tty_winsize` and `tty_winsize_px` answer with a terminal

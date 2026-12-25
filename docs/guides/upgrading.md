@@ -5,7 +5,9 @@ The short answer for every 1.x release so far: **no code change is
 required.** The API has been frozen since v1.0.0
 ([ADR 0003](../adr/0003-v1-api-freeze.md)), so a patch or minor bump cannot
 rename, re-arity or re-contract a public symbol, change a constant's value, or
-change the bytes an emitter writes. What a release *can* change is packaging,
+change the bytes an emitter writes. The one exception is a fix that makes the code
+do what its documentation already said; 1.8.1's `tty_title` is the only one so far
+that changed emitted bytes. What a release *can* change is packaging,
 the recommended way to use the API, and what you no longer have to write
 yourself. Those are the notes below.
 
@@ -19,7 +21,7 @@ Move the tag in your manifest and re-resolve:
 ```
 [deps.darshana]
 git     = "https://github.com/MacCracken/darshana.git"
-tag     = "1.8.0"
+tag     = "1.8.1"
 modules = ["dist/darshana.cyr"]
 ```
 
@@ -30,6 +32,45 @@ cyrius deps
 then rebuild and run your own suite. A consumer that resolves darshana by
 `path` reads the working tree, not the tag, so it picks up the bundle as soon as
 the tree changes; one that vendors `dist/darshana.cyr` by copy re-copies it.
+
+## 1.8.1
+
+**No code change and no new symbol.** Every emitter sends the same bytes, with one
+exception: `tty_title` sends none to the Linux console. The toolchain a build
+needs is the same as for 1.8.0. 1.8.1 makes the code do what its docstrings
+already said in six places:
+
+| Call | Through 1.8.0 | Now |
+|---|---|---|
+| `tty_echo_off` on Linux | when more than 4095 bytes were waiting (a paste), the rest stayed and became the secret | all waiting input is discarded |
+| `tty_cooked()` from a signal handler that lands inside `tty_raw` or `tty_echo_off` | could find nothing to restore and leave the terminal raw | restores it. If the handler returns, the call then makes its change again, so tear down after it |
+| `tty_read_signal` on Linux, on a file, a pipe or a terminal with 128 bytes to read | those bytes as a signal number | -1, unless the first four bytes happen to hold a number from 1 to 64 (the bytes are consumed either way) |
+| `tty_read_signal` on AGNOS, on anything but a signalfd | its first bytes as a signal number, or 0 | -1, and nothing is read (agnos ≥ 1.57.13) |
+| `tty_echo_off` on AGNOS while a program that ran yours already had the echo off | your exit turned the echo back on under it | it stays off |
+| `tty_title` with fd 1 on a Linux virtual console | sent the title, and a character such as `ś` or `Л` in it could start a control sequence there | sends nothing and answers 0; that console has no title ([ADR 0011](../adr/0011-no-title-on-the-linux-console.md)) |
+
+`tty_sanitize_buf`, `tty_has_ctl` and `tty_sgr_strip_buf` take plain text eight
+bytes at a time, with the same output: about a fifth to a quarter of the
+instructions on 4 KB of ASCII.
+
+Check these in your own code; the docstrings now say them:
+
+- **A title can still reach the Linux console by two ways darshana cannot see**:
+  through ssh, script(1) or a multiplexer, where fd 1 is a pty, and through
+  `tty_title_buf`, which only fills your buffer. Where the text is not yours and
+  `TERM` is `linux`, send no title.
+- **A repeat of `tty_echo_off` on the same fd discards nothing.** Before a second
+  prompt ("Repeat password:"), call `tty_flush_input(fd)`.
+- **Ctrl-C and Ctrl-\ still work at a `tty_echo_off` prompt**, and end your
+  process with the echo off unless you route SIGINT and SIGQUIT.
+- **From the background these calls can stop your process** (SIGTTOU):
+  `tty_raw`, `tty_raw_nonblock`, `tty_echo_off`, `tty_flush_input` and
+  `tty_cooked`. If your program can be moved to the background, skip the teardown's
+  `tty_cooked()` when `tcgetpgrp(fd)` succeeds and is not `getpgrp()`
+  ([ADR 0002](../adr/0002-state-restore-posture.md)).
+- **`tty_close_signalfd` may be called once per fd.** A second call closes
+  whatever has been given that number since. The example said every teardown
+  step could be repeated; that was wrong for this one.
 
 ## 1.8.0
 
@@ -235,8 +276,8 @@ What you can drop:
 | `CSI top;bot r` and its reset | `tty_scroll_region(top, bot)` / `tty_scroll_region_reset()`. Both also home the cursor |
 | `CSI ?1000h CSI ?1006h` and the reverse | `tty_mouse_enable()` / `tty_mouse_disable()` |
 | `CSI ?2004h` / `CSI ?2004l` | `tty_paste_enable()` / `tty_paste_disable()` |
-| an OSC 0 title, with or without your own scrubbing | `tty_title(s, len)` (up to 256 bytes) or `tty_title_buf`. The title is sanitized for you |
-| OSC 52 with your own base64 | `tty_clipboard_set(src, len)` (any length, streamed) or `tty_clipboard_buf` |
+| an OSC 0 title, with or without your own scrubbing | `tty_title(s, len)` (up to 256 bytes) or `tty_title_buf`. The title is sanitized for you, except that the Linux console (`TERM=linux`), which has no title, lets some characters break out of one. `tty_title` sends it nothing when it is on fd 1 (1.8.1); with `tty_title_buf`, or over ssh, that check is yours |
+| OSC 52 with your own base64 | `tty_clipboard_set(src, len)` (any length, streamed) or `tty_clipboard_buf`. Not on the agnos console, which has no clipboard and prints what is past 3066 bytes of input |
 | `CSI row;col H` or `CSI K` into a frame buffer | `tty_move_buf` / `tty_clear_to_eol_buf` |
 | SGR background codes 40–47 / 100–107 as literals | `TTY_BG_*` |
 | building `CSI a;b;c m` yourself | `tty_sgr_list_buf(buf, pos, codes, n)` or `tty_sgr_list(codes, n)`, with `codes` an i64 array of 1–16 codes |

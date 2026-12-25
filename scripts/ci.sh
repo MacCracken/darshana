@@ -48,10 +48,10 @@ pin() {
 # runs on. Adding or removing an assertion means updating its pin in the
 # same change, which is the point: a count that moves by itself is a test
 # that stopped running.
-EXPECT_UNIT=446
-EXPECT_PTY=139
+EXPECT_UNIT=463
+EXPECT_PTY=183
 EXPECT_IDENTITY=33
-EXPECT_AGNOS=49
+EXPECT_AGNOS=51
 
 # check_total <label> <expected> <file-with-suite-output>
 check_total() {
@@ -96,12 +96,13 @@ cbuild() {
 
 # run_suite <label> <expected-total> <command...> — run, always print, then
 # require exit 0, the pinned total, no unsanctioned SKIP, and (for a
-# `cyrius test` compile) no compiler warning.
+# `cyrius test` compile) no compiler warning. Stdin is /dev/null, as it is in
+# CI (v1.8.1).
 run_suite() {
     local label="$1" want="$2" f rc
     shift 2
     f="$(mktemp)"
-    "$@" > "$f" 2>&1; rc=$?
+    "$@" < /dev/null > "$f" 2>&1; rc=$?
     cat "$f"
     [ $rc -eq 0 ] || { rm -f "$f"; return $rc; }
     check_total "$label" "$want" "$f" || { rm -f "$f"; return 1; }
@@ -140,9 +141,13 @@ gate_deps() {
 
 # ---- smoke-binary --------------------------------------------------------
 # Compile-link smoke: the include chain resolves end-to-end and the
-# dead-code eliminator has not dropped a live symbol.
+# dead-code eliminator has not dropped a live symbol. programs/surface.cyr
+# (v1.8.1) names every public symbol with its arguments; compiling it here and
+# in the agnos and aarch64 gates is what catches a changed argument count, or
+# a function with no AGNOS peer.
 gate_smoke_binary() {
     mkdir -p build
+    cbuild programs/surface.cyr build/darshana-surface || return 1
     cbuild programs/smoke.cyr build/darshana-smoke || return 1
     local out; out="$(./build/darshana-smoke)"
     if [ "$out" != "darshana smoke ok" ]; then
@@ -153,20 +158,26 @@ gate_smoke_binary() {
 }
 
 # ---- lint ----------------------------------------------------------------
-# Same tolerance policy as chakshu/owl/cyim: every src file clean; the only
+# Same tolerance policy as chakshu/owl/cyim: every file clean; the only
 # acceptable warning is the cosmetic "exceeds 120 characters" rule on
-# comment-divider lines. The exit status is not the verdict — cyrius 6.6.20
-# exits 0 even when it prints warnings (checked) — so the filtered warning
-# lines are.
+# comment-divider lines. `cyrius lint` exits 0 with warnings and without, so
+# the filtered warning lines are the verdict on them; any other status, or no
+# "N warnings" summary, means it did not lint the file (v1.8.1 — through 1.8.0
+# a crashing linter passed). Formatting is checked over the tests as well.
 gate_lint() {
-    local fail=0 f out bad
-    for f in src/*.cyr; do
-        out="$(cyrius lint "$f" 2>&1 || true)"
+    local fail=0 f out
+    for f in src/*.cyr programs/*.cyr docs/examples/*.cyr; do
+        out="$(cyrius lint "$f" 2>&1)" && echo "$out" | grep -qE '^[0-9]+ warnings?$' \
+            || { err "lint: cyrius lint did not lint $f"; fail=1; }
         echo "$out"
-        bad="$(echo "$out" | grep -E '^\s*warn ' | grep -v 'exceeds 120 characters' || true)"
-        [ -n "$bad" ] && fail=1
+        if echo "$out" | grep -E '^\s*warn ' | grep -v 'exceeds 120 characters'; then
+            err "lint: non-cosmetic warnings in $f"; fail=1
+        fi
     done
-    [ $fail -eq 0 ] || { err "lint: non-cosmetic warnings present"; return 1; }
+    for f in src/*.cyr programs/*.cyr docs/examples/*.cyr tests/*.*cyr; do
+        cyrius fmt --check "$f" || { err "fmt: $f is not in 'cyrius fmt' form"; fail=1; }
+    done
+    return $fail
 }
 
 # ---- unit / pty / identity ----------------------------------------------
@@ -188,8 +199,8 @@ gate_pty() {
 
 # v1.1.4. Every `_buf` composer over its whole input domain into a poisoned
 # guard region (nothing outside [pos, ret) may change; every call inside its
-# documented byte budget; a rejection writes nothing), plus eleven frozen
-# digests over everything darshana emits (ADR 0003). ~33.6M records.
+# documented byte budget; a rejection writes nothing), plus frozen digests
+# over everything darshana emits (ADR 0003). ~33.6M records.
 gate_identity() {
     run_suite "tests/identity.tcyr" "$EXPECT_IDENTITY" cyrius test tests/identity.tcyr
 }
@@ -198,6 +209,36 @@ gate_identity() {
 # docs/examples/ is documentation that has to keep WORKING. Each example
 # checks tty_isatty first and degrades cleanly, so running it without a TTY
 # proves the include chain, the syscall surface and the no-TTY path.
+#
+# check_tty_path <name> <source> <keys> <signal> — run a built example on a
+# real pty, type <keys>, and send it <signal> if it is still up after 2 s: KILL
+# is a failure, TERM the exit under test. The transcript must show each mode
+# the source sets being set, and undone last — an example that never got that
+# far fails (through 1.8.0 it was reported ok) — and `stty -g` on that pty must
+# read the same after it as before, or the run exits 99. The keys' pipe is held
+# open past the 2 s, because script(1) types Ctrl-D when its input ends; an
+# example that routes signals and ends before the TERM is sent, fails.
+check_tty_path() {
+    local out="build/example-$1.tty" rc=0 t0=$SECONDS s fn mode want seen cmd
+    cmd='s=$(stty -g); timeout --foreground --preserve-status -k 2 -s '"$4 2 ./build/example-$1"
+    cmd+='; r=$?; [ $r -ne 0 ] || { [ -n "$s" ] && [ "$(stty -g)" = "$s" ]; } || r=99; exit $r'
+    SHELL=/bin/sh timeout 30 script -qec "$cmd" /dev/null > "$out" \
+        < <(printf '%s' "$3"; exec sleep 5 2> /dev/null) || rc=$?
+    if [ $rc -eq 99 ]; then err "$1 left the terminal's settings changed (keys '$3', SIG$4): tty_cooked() did not run before exit"; return 1; fi
+    [ $rc -eq 0 ] || { err "$1 exited non-zero (or hung) on the TTY path (keys '$3', SIG$4)"; return 1; }
+    if [ "$4" = TERM ] && [ $((SECONDS - t0)) -lt 2 ] && grep -q '^[^#]*tty_open_signalfd(' "$2"; then err "$1 ended by itself, before SIGTERM was sent"; return 1; fi
+    if grep -aq 'not a TTY' "$out"; then err "$1 took its no-TTY path on a real terminal"; return 1; fi
+    for s in 'tty_alt_enter 1049 h*l' 'tty_cursor_hide 25 l*h' \
+             'tty_mouse_enable 1000 h*l' 'tty_paste_enable 2004 h*l'; do
+        read -r fn mode want <<< "$s"
+        grep -q "^[^#]*$fn()" "$2" || continue
+        seen="$(grep -aoE $'\033\\[\\?'"$mode[hl]" "$out" | grep -o '[hl]$' | tr -d '\n')"
+        # shellcheck disable=SC2053  # $want is a pattern
+        [[ "$seen" == $want ]] || { err "$1 calls $fn(), but its terminal saw mode ?$mode go '$seen', not '$want' (h sets it, l clears it)"; return 1; }
+    done
+    echo "$1: TTY path ok (keys '$3', SIG$4: every mode undone, terminal restored)"
+}
+
 gate_examples() {
     local fail=0 ex name out
     mkdir -p build
@@ -212,31 +253,12 @@ gate_examples() {
             *) warn "$name did not take the no-TTY path; output was: $out" ;;
         esac
 
-        # v1.1.4: the TTY path, too. Through v1.1.3 CI ran each example with
-        # stdin from /dev/null only, so nothing past the isatty check ever
-        # executed — an example that dropped tty_cooked() from its teardown
-        # stayed green. Under script(1) the example gets a real pty, a 'q'
-        # keypress drives it through the loop and the teardown, and the
-        # transcript must show the alt screen entered AND left, and a final
-        # line ending in CRLF — which only appears once tty_cooked() has
-        # restored output processing (raw mode leaves a bare LF).
+        # v1.1.4: the TTY path, too, on the real pty script(1) makes. Twice
+        # since v1.8.1: ended by a 'q' keypress, and by a SIGTERM.
         if command -v script >/dev/null 2>&1; then
-            # A file, not $(...): command substitution strips the trailing
-            # newline, which is exactly the byte this check reads.
-            local tty_out
-            tty_out="build/example-$name.tty"
-            printf 'q' | timeout 30 script -qec "./build/example-$name" /dev/null > "$tty_out" \
-                || { err "$name exited non-zero (or hung) on the TTY path"; fail=1; continue; }
-            if grep -qF "$(printf '\033[?1049h')" "$tty_out"; then
-                if ! grep -qF "$(printf '\033[?1049l')" "$tty_out"; then
-                    err "$name entered the alt screen and never left it"; fail=1; continue
-                fi
-                if [ "$(tail -c 2 "$tty_out" | od -An -c | tr -d ' ')" != '\r\n' ]; then
-                    err "$name's last line is not CRLF-terminated: tty_cooked() did not run before exit"
-                    fail=1; continue
-                fi
-            fi
-            echo "$name: TTY path ok (alt screen left, terminal restored)"
+            check_tty_path "$name" "$ex" q KILL && check_tty_path "$name" "$ex" '' TERM || fail=1
+        elif [ -n "${GITHUB_ACTIONS:-}" ]; then
+            err "script(1) not found — $name's TTY path was not exercised"; fail=1
         else
             warn "script(1) not found — $name's TTY path was not exercised"
         fi
@@ -252,6 +274,7 @@ gate_examples() {
 gate_agnos() {
     mkdir -p build
     cbuild --agnos programs/smoke.cyr build/darshana-smoke-agnos || return 1
+    cbuild --agnos programs/surface.cyr build/darshana-surface-agnos || return 1
     cbuild --agnos tests/agnos.tcyr build/agnos-tests || return 1
     run_suite "tests/agnos.tcyr (--agnos)" "$EXPECT_AGNOS" ./build/agnos-tests
 }
@@ -290,6 +313,7 @@ gate_aarch64() {
     fi
     mkdir -p build
     cbuild --aarch64 programs/smoke.cyr   build/darshana-smoke-a64 || return 1
+    cbuild --aarch64 programs/surface.cyr build/a64-surface        || return 1
     cbuild --aarch64 tests/darshana.tcyr  build/a64-unit           || return 1
     cbuild --aarch64 tests/pty.tcyr       build/a64-pty            || return 1
     cbuild --aarch64 tests/identity.tcyr  build/a64-identity       || return 1
@@ -352,7 +376,7 @@ gate_dce() {
     out="$(./build/darshana-smoke-dce)"
     if [ "$out" != "darshana smoke ok" ]; then err "DCE smoke mismatch: $out"; return 1; fi
     # v1.1.4: programs/smoke.cyr calls no darshana function at all — under
-    # DCE every one of the 29 is dead code there — so the binary above
+    # DCE the whole library is dead code there — so the binary above
     # proves the include chain and nothing about darshana. The suites DO
     # call the surface, so they run under DCE too, with their pinned totals.
     CYRIUS_DCE=1 run_suite "tests/darshana.tcyr (DCE)" "$EXPECT_UNIT" cyrius test tests/darshana.tcyr || return 1
@@ -377,6 +401,11 @@ gate_security() {
         }' src/*.cyr)"
     if [ -n "$big" ]; then err "large stack buffer"; echo "$big"; fail=1; fi
 
+    # Every scan of the library, here and in lint and smoke.sh, reads
+    # src/*.cyr, so a module bundled from anywhere else is scanned by none.
+    hits="$(grep -v '^ *#' cyrius.cyml | grep -oE '"[^"]+\.cyr"' | grep -vxE '"(src/[^/]+|programs/smoke)\.cyr"' || true)"
+    if [ -n "$hits" ]; then err "cyrius.cyml bundles a module the src/*.cyr scans do not read"; echo "$hits"; fail=1; fi
+
     bash scripts/platform-gate.sh             || fail=1
     bash scripts/platform-gate.sh --self-test || fail=1
     bash scripts/syscall-audit.sh --self-test || fail=1
@@ -391,7 +420,7 @@ gate_security() {
 # the version through ${file:VERSION} rather than a literal. (The dist
 # header is regenerated from VERSION, so distlib-drift covers it.)
 gate_docs() {
-    local missing=0 f v
+    local missing=0 f v tag
     for f in README.md CHANGELOG.md VERSION LICENSE cyrius.cyml cyrius.lock CLAUDE.md \
              docs/development/roadmap.md docs/development/state.md \
              docs/adr/0001-name-darshana.md docs/adr/0002-state-restore-posture.md \
@@ -406,21 +435,42 @@ gate_docs() {
     if ! grep -qE '^version *= *"\$\{file:VERSION\}"' cyrius.cyml; then
         err "cyrius.cyml version no longer pulls from VERSION"; missing=1
     fi
-    [ $missing -eq 0 ] && echo "Version consistent: VERSION = CHANGELOG = cyrius.cyml = $v"
+    # The manifest snippets a consumer copies (v1.8.1): each example's, and the
+    # guide's first, must pin this version.
+    for f in docs/examples/*.cyr docs/guides/upgrading.md; do
+        tag="$(grep -oE 'tag *= *"[^"]*"' "$f" | head -1 | cut -d'"' -f2)"
+        if [ -n "$tag" ] && [ "$tag" != "$v" ]; then
+            err "$f tells a consumer to pin $tag, but VERSION is $v"; missing=1
+        fi
+    done
+    [ $missing -eq 0 ] && echo "Version consistent: VERSION = CHANGELOG = cyrius.cyml = documented tags = $v"
 
     # CI wiring (v1.1.4): every gate in this script must be called by
     # ci.yml, and ci.yml may call no gate this script lacks — otherwise a
     # gate added here never runs in CI, which is a gate in name only.
-    local listed called
+    #
+    # v1.8.1: only a live `run: bash scripts/ci.sh <gate>` line is a call — a
+    # commented-out step used to count — no step may be conditional or allowed
+    # to fail, and no push may be filtered out by path. A gate_ function ALL_GATES leaves out
+    # fails too, and so does a file in tests/ that no script runs.
+    local listed defined called
     listed="$(for g in $ALL_GATES; do echo "$g"; done | sort)"
-    called="$(grep -oE 'scripts/ci\.sh [a-z0-9-]+' .github/workflows/ci.yml | awk '{print $2}' | sort -u)"
-    if [ "$listed" != "$called" ]; then
-        err "ci.yml and scripts/ci.sh disagree on the gate list"
-        diff <(echo "$listed") <(echo "$called") | sed 's/^/    /'
+    defined="$(declare -F | sed -n 's/^declare -f gate_//p' | tr _ - | sort)"
+    called="$(sed -nE 's/^ +(- )?run: bash scripts\/ci\.sh ([a-z0-9-]+)( +#.*)?$/\2/p' .github/workflows/ci.yml | sort)"
+    if [ "$listed" != "$defined" ] || [ "$listed" != "$called" ]; then
+        err "scripts/ci.sh's ALL_GATES, its gate_ functions and ci.yml disagree on the gate list"
+        diff <(echo "$listed") <(echo "$defined") | sed 's/^/    functions: /'
+        diff <(echo "$listed") <(echo "$called") | sed 's/^/    ci.yml: /'
         missing=1
     else
         echo "  OK: ci.yml calls every scripts/ci.sh gate ($(echo "$listed" | wc -l))"
     fi
+    if grep -nE '^[^#]*\b(if|continue-on-error|paths|paths-ignore):' .github/workflows/ci.yml; then
+        err "ci.yml has a step that can be skipped, or can fail without failing the job, or a path filter"; missing=1
+    fi
+    for f in tests/*; do
+        grep -v '^ *#' scripts/*.sh | grep -qF "$f" || { err "no script runs $f"; missing=1; }
+    done
     return $missing
 }
 

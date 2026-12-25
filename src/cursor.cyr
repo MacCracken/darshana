@@ -22,7 +22,7 @@
 # Renamed from `tty_itoa` in v0.7.0 with the return harmonized from
 # digit-count to new-position: the old name was a generic misnomer and
 # the digit-count return was the lone odd-one-out in the `_buf` family
-# (every other `_buf` helper returns the new position) — a documented
+# (every other `_buf` helper returns the new position).
 #
 # Byte budget: 1 byte when `val <= 0`; up to 19 bytes for a positive
 # i64 (i64 max is 19 decimal digits). There is no capacity argument,

@@ -36,19 +36,19 @@ jobs:
         # $HOME/.cyrius/versions/$CYRIUS_VERSION/lib and hard-fails with
         # "pins version X but it is not installed" if only the flattened
         # dirs exist. The installer lays out versions/<v>/{bin,lib} and
-        # symlinks bin/ + lib/ at it, and additionally does SHA256 +
-        # signature verification the hand-rolled block skipped. Same
-        # pattern as patra / libro.
+        # symlinks bin/ + lib/ at it, and checks the tarball's SHA-256.
+        # Same pattern as patra / libro.
         #
-        # v1.1.4: the installer is fetched AT THE PINNED TAG, not from
-        # `main`. install.sh embeds the Ed25519 public key that verifies the
-        # release tarball's signature, so fetching it from a moving branch
-        # left the trust anchor itself unpinned — whatever `main` said the
-        # key was, CI believed. The tag is derived from the same cyrius.cyml
-        # pin, so no version is hardcoded here. Verified for 6.6.20: the tag's
-        # installer, run into a scratch CYRIUS_HOME, installs 6.6.20 with
-        # "checksum verified" and "signature verified (Ed25519)" and ships
-        # bin/cycc_aarch64.
+        # The Ed25519 signature is NOT verified here. The installer checks it
+        # only when a cyrsign from an earlier install is already on the
+        # machine, and a fresh runner has none: it prints "signature check
+        # skipped", and what is left is HTTPS plus a SHA-256 file served from
+        # the same place as the tarball. (Corrected v1.8.1.)
+        #
+        # v1.1.4: the installer is fetched AT THE PINNED TAG, not from `main`,
+        # so a run gets the installer of the version it installs and not
+        # whatever a moving branch holds that day. The tag is derived from the
+        # same cyrius.cyml pin, so no version is hardcoded here.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"

@@ -11,17 +11,21 @@
 # a process born on the emulator's channel can read that window's size, so
 # the suite plays the emulator and spawns itself as `/bin/agnsh window` and
 # `/bin/agnsh race`. Those roles print nothing: their stdout is the channel,
-# and they answer with records the suite asserts on.
+# and they answer with records the suite asserts on. A third role,
+# `/bin/agnsh prompt`, is a child of the console that hides the echo itself.
+#
+# Keys are typed too (v1.8.1): the machine has a USB keyboard, and each
+# `DARSHANA-LIVE-KEY <key>;` line the suite prints makes the script press one.
 #
 # It is a `.cyr`, not a `.tcyr`, so a bare `cyrius test` never runs it on
 # the host. Do not run it on Linux: `tty_isatty` there would issue agnos
 # winsize#60, which is Linux `exit`.
 #
-# What it cannot reach: the old-kernel answers, which need an older kernel;
-# the flush itself, which needs typed keys to discard; and the CONSOLE's
-# SIGWINCH post, which needs agnos's TTY_SELFTEST geometry knob. agnos's own
-# tty-smoke proves that post goes to a bit-28 signalfd watcher, and the
-# window's own post is read here through TTY_SIGMASK_WINCH.
+# What it cannot reach: a kernel older than 1.57.13, whose answers are run
+# here with the probe's cached answer set to "no"; and the CONSOLE's SIGWINCH
+# post, which needs agnos's TTY_SELFTEST geometry knob. agnos's own tty-smoke
+# proves that post goes to a bit-28 signalfd watcher, and the window's own
+# post is read here through TTY_SIGMASK_WINCH.
 
 include "src/main.cyr"
 
@@ -51,11 +55,56 @@ fn _grid(fd) {
     return _pair(r, c);
 }
 
+# ---- keys ------------------------------------------------------------------
+
+# What the console has for a read that does not wait: -2 nothing, -3 a line
+# begun and not ended, which stays there, or the length of the line it took.
+fn _typed() {
+    var line[64];
+    return sys_read_nb(0, &line, 64);
+}
+
+# Ask for a key press with the marker `ask`, and wait until the console no
+# longer answers `was`, for `ms` at most. Returns what it answers then.
+fn _press(ask, was, ms) {
+    println(ask);
+    var t0 = sys_uptime_ms();
+    var now = _typed();
+    while (now == was && sys_uptime_ms() - t0 < ms) {
+        sys_sleep_ms(10);
+        now = _typed();
+    }
+    return now;
+}
+
+# ---- the child with a prompt of its own -----------------------------------
+
+# `prompt`: hide the console's echo and put it back, under a parent that has
+# already hidden it. Exits 0 if both worked and the echo is still hidden.
+fn role_prompt() {
+    if (tty_echo_off(0) != 0) { return 1; }
+    if (tty_cooked() != 0) { return 2; }
+    if (_noecho() == 0) { return 3; }
+    return 0;
+}
+
+# `reader`: be part-way through a hidden line, then put the echo back and end.
+# The echo goes off only once the key is here, so a parent that sees it off
+# knows that this process holds the console's line.
+fn role_reader() {
+    if (_press("DARSHANA-LIVE-KEY y;", 0 - 2, 10000) != 0 - 3) { return 1; }
+    sys_console_mode(CM_NOECHO, 0);
+    sys_sleep_ms(500);
+    sys_console_mode(0, CM_NOECHO);
+    return 0;
+}
+
 # ---- the program inside the window ----------------------------------------
 
 # `window`: for each byte from the emulator, answer one 64-byte record of what
 # darshana says about the window now. Ends when the emulator closes its end.
-#   +0 tty_winsize(1)   +8 tty_winsize_px's rc    +16 its grid   +24 its pixels
+# The pixels are asked through fd 0, which is the window as much as fd 1 is.
+#   +0 tty_winsize(1)   +8 tty_winsize_px(0)'s rc +16 its grid   +24 its pixels
 #   +32 +40 tty_read_signal, twice, on a TTY_SIGMASK_WINCH signalfd
 #   +48 tty_winsize of a file, which is not the window     +56 tty_isatty(1)
 fn role_window() {
@@ -69,7 +118,7 @@ fn role_window() {
         var x = 0;
         var y = 0;
         store64(&rec + 0, _grid(1));
-        store64(&rec + 8, tty_winsize_px(1, &r, &c, &x, &y));
+        store64(&rec + 8, tty_winsize_px(0, &r, &c, &x, &y));
         store64(&rec + 16, _pair(r, c));
         store64(&rec + 24, _pair(x, y));
         store64(&rec + 32, tty_read_signal(sfd));
@@ -161,6 +210,8 @@ fn main() {
         alloc_init();
         if (streq(argv(1), "window") == 1) { return role_window(); }
         if (streq(argv(1), "race") == 1) { return role_race(); }
+        if (streq(argv(1), "prompt") == 1) { return role_prompt(); }
+        if (streq(argv(1), "reader") == 1) { return role_reader(); }
         return 1;
     }
     alloc_init();
@@ -215,8 +266,29 @@ fn main() {
     assert_eq(tty_cooked(), 0, "tty_cooked");
     assert_eq(_noecho(), CM_NOECHO, "the state from before is put back: still off");
     sys_console_mode(0, CM_NOECHO);
-    # tty_forget frees the slot and makes no call.
-    assert_eq(tty_echo_off(0), 0, "echo off again");
+    # v1.8.1 — the flags carry this process's CM_NOSERIAL beside the console's
+    # echo bit. It must be taken for neither. Nothing is printed while it is
+    # set: that would not reach the serial log.
+    sys_console_mode(CM_NOSERIAL, 0);
+    tty_echo_off(0);
+    var hid = _noecho();
+    tty_cooked();
+    sys_console_mode(0, CM_NOSERIAL);
+    assert_eq(hid, CM_NOECHO, "with CM_NOSERIAL set, the echo still goes off");
+    assert_eq(_noecho(), 0, "and comes back: only CM_NOECHO is saved");
+    # v1.8.1 — agnos ends the mode with the process that set the bit last. A
+    # child that hides the echo itself must not become that process: the echo
+    # would come back when it exits, under a parent still reading a secret.
+    tty_echo_off(0);
+    var kid = "/bin/agnsh prompt";
+    assert_eq(sys_waitpid_block(sys_spawn_path(kid, strlen(kid))), 0, "the child hides it, restores it and exits 0");
+    assert_eq(_noecho(), CM_NOECHO, "the parent's echo-off outlives the child");
+    tty_cooked();
+    assert_eq(_noecho(), 0, "and the parent brings the echo back");
+    # tty_forget frees the slot and makes no call. (Taken on fd 1 here, so the
+    # slot is shown to hold the fd it was given.)
+    assert_eq(tty_echo_off(1), 0, "echo off again, on fd 1");
+    assert_eq(tty_echo_off(0), 0 - 1, "fd 0 while fd 1 holds the slot: refused");
     assert_eq(tty_forget(), 0, "tty_forget");
     assert_eq(_tty_in_raw, 0, "the slot is free");
     assert_eq(_noecho(), CM_NOECHO, "the console is left as it was: echo still off");
@@ -324,6 +396,25 @@ fn main() {
     assert_eq(tty_read_signal(sfd), 2, "the signalfd reads SIGINT (2)");
     assert_eq(tty_read_signal(sfd), 0, "consumed: nothing pending again");
     assert_eq(tty_close_signalfd(sfd, TTY_SIGMASK_EXIT), 0, "tty_close_signalfd");
+    assert_eq(tty_read_signal(sfd), 0 - 1, "it closed the fd: -1, not 0");
+
+    # v1.8.1 — through 1.8.0 the first bytes of anything were taken for a
+    # signal, and lost to their reader. A stale signalfd number does that: agnos
+    # gives the next fd opened the lowest free one.
+    test_group("agnos live — tty_read_signal on what is not a signalfd");
+    var two = 2;
+    sys_write(pwr, &two, 8);
+    assert_eq(tty_read_signal(prd), 0 - 1, "a pipe that holds the number 2: -1");
+    assert_eq(tty_read_signal(f), 0 - 1, "a file: -1");
+    assert_eq(tty_read_signal(0), 0 - 1, "the console: -1");
+    # A kernel without fd_kind#111 cannot say what an fd is and keeps the older
+    # answers, so the pipe's bytes are a signal there. Here that also shows
+    # that the call above left them in the pipe.
+    _agnos_tty_calls = 0 - 1;
+    assert_eq(tty_isatty(f), 1, "before agnos 1.57.13: a file is a terminal while the console is up");
+    assert_eq(tty_read_signal(prd), 2, "and the pipe answers with its bytes, still there");
+    assert_eq(tty_read_signal(31), 0 - 1, "but an fd that cannot be read is -1");
+    _agnos_tty_calls = 1;
 
     # v1.7.1 — the rollback. tty_open_signalfd blocks the mask before it asks
     # for the signalfd, so a refused signalfd must undo that block, and only
@@ -356,6 +447,52 @@ fn main() {
     assert_eq(_sigmask(), TTY_SIGMASK_EXIT, "and the whole EXIT mask is blocked");
     assert_eq(tty_close_signalfd(sfd2, TTY_SIGMASK_EXIT), 0, "tty_close_signalfd");
     assert_eq(_sigmask(), 0, "nothing is left blocked");
+
+    # v1.8.1 — what tty_echo_off and tty_flush_input discard: without it, keys
+    # typed before a password prompt become the secret. A `y` with no Enter is
+    # a line begun, which the console reports and keeps, so each check knows
+    # that there is a key to discard and needs no guessed sleep.
+    test_group("agnos live — keys typed before the call");
+    var y = "DARSHANA-LIVE-KEY y;";
+    var n = 0 - 2;
+    var tries = 0;
+    while (n == 0 - 2 && tries < 5) {
+        n = _press(y, 0 - 2, 3000);
+        tries = tries + 1;
+    }
+    assert_eq(n, 0 - 3, "a typed key reaches the console");
+    # The first key of a boot can get lost, hence the tries. Keys arrive in
+    # order, so once Enter is here none of them is still on its way.
+    assert(_press("DARSHANA-LIVE-KEY ret;", 0 - 3, 10000) >= 2, "and Enter ends its line");
+    assert_eq(_press(y, 0 - 2, 10000), 0 - 3, "a key is waiting");
+    tty_flush_input(0);
+    assert_eq(_typed(), 0 - 2, "tty_flush_input discards it");
+    assert_eq(_press(y, 0 - 2, 10000), 0 - 3, "a key is waiting");
+    tty_echo_off(0);
+    assert_eq(_typed(), 0 - 2, "tty_echo_off discards it");
+    assert_eq(_press(y, 0 - 2, 10000), 0 - 3, "a key is waiting");
+    tty_echo_off(0);
+    assert_eq(_typed(), 0 - 3, "tty_echo_off again on the same fd discards nothing");
+    tty_cooked();
+    sys_console_mode(CM_NOECHO, 0);
+    tty_echo_off(0);
+    assert_eq(_typed(), 0 - 2, "with the echo already off, tty_echo_off discards it too");
+    tty_cooked();
+    sys_console_mode(0, CM_NOECHO);
+    # The discard waits for a process that is part-way through a line. If that
+    # process had the echo off and puts it back meanwhile, it is this call's to
+    # turn off: a 0 with the echo on would show the secret.
+    kid = "/bin/agnsh reader";
+    pid = sys_spawn_path(kid, strlen(kid));
+    var st = 0 - 2;
+    while (st == 0 - 2 && _noecho() == 0) {
+        sys_sleep_ms(5);
+        st = sys_waitpid(pid);
+    }
+    assert_eq(tty_echo_off(0), 0, "echo off while another process is reading a hidden line");
+    assert_eq(_noecho(), CM_NOECHO, "the echo is off once that process has put it back");
+    assert_eq(sys_waitpid_block(pid), 0, "which it did");
+    tty_cooked();
 
     file_close(f);
     file_close(prd);

@@ -60,6 +60,11 @@
 # build; they join the agnos tokens.
 #
 # v1.8.0: so do `sys_chan_winsz` and `sys_chan_winsz_px`, for the same reason.
+#
+# v1.8.1: the peer rule also rejects a public function defined in one arm only
+# — through 1.8.0 it looked only at names defined twice, so deleting a peer
+# passed. A function outside both arms is one shared copy (`tty_forget`, the
+# signalfd pair) and needs no peer. The agnos `FDK_` names are one token.
 
 set -eu
 
@@ -91,8 +96,9 @@ $_stray"
     echo "$_f:$_s-$_e"
 }
 
-# $1 = file. Every function defined more than once must be a Linux/AGNOS
-# peer pair: one definition inside each target gate, none outside either.
+# $1 = file. Every function defined more than once, and every public one
+# defined in a target gate, must be a Linux/AGNOS peer pair: one definition
+# inside each gate, none outside either.
 check_peers() {
     _bad=$(awk '
         /^#ifdef CYRIUS_TARGET_LINUX/ { g = "linux"; next }
@@ -104,8 +110,10 @@ check_peers() {
             if (g == "linux") lin[n]++; else if (g == "agnos") agn[n]++; else out[n]++
         }
         END {
-            for (n in cnt) if (cnt[n] > 1 && (lin[n] != 1 || agn[n] != 1 || out[n] > 0))
-                print n " —" where[n]
+            for (n in cnt) {
+                if (cnt[n] == 1 && (out[n] || n ~ /^_/)) continue
+                if (lin[n] != 1 || agn[n] != 1 || out[n] > 0) print n " —" where[n]
+            }
         }' "$1")
     [ -z "$_bad" ] || fail "$1: a platform peer is not one-per-gate (each needs exactly one definition in the CYRIUS_TARGET_LINUX gate and one in the CYRIUS_TARGET_AGNOS gate):
 $_bad"
@@ -117,7 +125,7 @@ run() {
         check_peers "$f"
         r=$(check_gate "$f" '(SYS_IOCTL|sys_ioctl|TCGETS|TCSETS|TIOCGWINSZ)' CYRIUS_TARGET_LINUX "Linux ioctl")
         [ -n "$r" ] && lin_report="$lin_report $r"
-        r=$(check_gate "$f" 'sys_winsize|sys_read_nb|sys_console_mode|sys_fd_kind|sys_chan_winsz|FDK_CONSOLE|FDK_CHAN|CM_NOECHO|CM_FLUSH' CYRIUS_TARGET_AGNOS "agnos syscall")
+        r=$(check_gate "$f" 'sys_winsize|sys_read_nb|sys_console_mode|sys_fd_kind|sys_chan_winsz|FDK_|CM_NOECHO|CM_FLUSH' CYRIUS_TARGET_AGNOS "agnos syscall")
         [ -n "$r" ] && agn_report="$agn_report $r"
     done
     # The gates must exist SOMEWHERE — a corpus-driven check that finds no
@@ -168,9 +176,14 @@ if [ "${1:-}" = "--self-test" ]; then
     probe "agnos sys_chan_winsz outside the AGNOS gate" "outside the CYRIUS_TARGET_AGNOS gate" \
         termios.cyr 'fn _probe_cw() { return sys_chan_winsz(0); }'
     # The PEER rule (v1.2.1): a third definition of a peer, ungated — the
-    # shape of a Linux signalfd body moved below the AGNOS #endif.
+    # shape of a Linux body moved below the AGNOS #endif.
     probe "a platform peer defined outside both gates" "is not one-per-gate" \
-        termios.cyr 'fn tty_close_signalfd(fd, sigmask) { return 0; }'
+        termios.cyr 'fn tty_isatty(fd) { return 0; }'
+    # A public function with a Linux arm and no AGNOS peer (v1.8.1).
+    probe "a public function in one arm only" "is not one-per-gate" \
+        cursor.cyr '#ifdef CYRIUS_TARGET_LINUX
+fn tty_probe_one(fd) { return 0; }
+#endif'
     # Negative control: the real tree must still pass.
     if ( "$0" >/dev/null 2>&1 ); then
         echo "  ok: real $SRC_DIR still passes (not vacuous)"

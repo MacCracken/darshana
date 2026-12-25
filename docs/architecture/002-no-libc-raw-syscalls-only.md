@@ -53,8 +53,9 @@ the compiler's "syscall not routed" diagnostic is Mach-O-only:
 
 Two gates enforce it, and both carry a `--self-test` because a gate that cannot
 fail proves nothing. `scripts/platform-gate.sh` checks **positionally** (by line
-number) and **corpus-wide** (every `src/*.cyr`, not one file) that Linux ioctl and
-signalfd tokens stay inside the Linux gate and agnos tokens inside theirs.
+number) and **corpus-wide** (every `src/*.cyr`, not one file) that Linux ioctl
+tokens stay inside the Linux gate and agnos tokens inside theirs. (The signalfd
+wrappers have the same names on both targets, so they are in neither list.)
 `scripts/syscall-audit.sh` refuses any syscall number written as a bare integer,
 and any locally-declared syscall constant outside an arch (or AGNOS-target) gate,
 anywhere in `src/`, `tests/`, `programs/` or `docs/examples/`. Through v1.2.0
@@ -89,8 +90,9 @@ hand-written NATIVE aarch64 number that collides with an x86_64 one can be
 "translated" into the wrong call: aarch64's ppoll is 73, which is x86_64's flock.
 That is why the stdlib spells such numbers as private aliases (`SYS_PPOLL = 1073`,
 translated back to 73), and why the rule is "prefer the stdlib's constant" before
-"declare your own per arch". `docs/examples/raw_loop.cyr` (v1.1.4) uses the
-stdlib's `SYS_PPOLL` on aarch64 for exactly this reason.
+"declare your own per arch". `docs/examples/raw_loop.cyr` uses the stdlib's
+`SYS_POLL` for exactly this reason: aarch64 has no poll(2), and the compiler
+routes that constant to ppoll there.
 
 **No terminfo means no capability negotiation.** darshana emits vt100/xterm
 sequences unconditionally and never asks the terminal what it supports. That is
@@ -99,8 +101,13 @@ valid on any vt100-compatible terminal regardless of host OS. A terminal that
 does not understand `CSI ?1049h` gets it anyway. Capability detection would mean
 terminfo or a query/response round-trip, and no consumer has asked.
 
+One emitter does ask where it is writing. Since 1.8.1 `tty_title` sends nothing
+when fd 1 is a Linux virtual console, because text can break out of a title there
+([ADR 0011](../adr/0011-no-title-on-the-linux-console.md)). That is one ioctl to
+the kernel about a hazard, not a question to the terminal about what it can do.
+
 **Write results are not checked.** Every escape emitter discards the `write(2)`
-return. A short write on a 3–8 byte escape to a terminal does not happen in
+return. A short write on an escape of a few bytes to a terminal does not happen in
 practice, and a consumer mid-render has no useful recovery, so the emitters stay
 call-site-clean and always return 0. The `_buf` composers are the escape hatch
 for anyone who wants one checked write per frame instead of many unchecked ones.

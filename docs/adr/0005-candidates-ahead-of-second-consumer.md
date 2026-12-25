@@ -49,8 +49,11 @@ so each shape copies the hand-rolled code that exists:
   - standard RFC 4648 base64 with padding.
 
   The title goes through `tty_sanitize_buf` (UTF-8 mode, nothing kept), so the
-  text cannot end the escape early. The direct `tty_title` takes at most 256
-  bytes, thoth's cap. `tty_clipboard_set` streams in 48-byte pieces, so its
+  text cannot end the escape early — except on the Linux console, found in the
+  1.8.1 audit: it reads an OSC as raw bytes, and the 0x9B byte inside a
+  character such as U+015B or U+041B starts a CSI there. Since 1.8.1 `tty_title`
+  sends that console nothing ([ADR 0011](0011-no-title-on-the-linux-console.md)).
+  The direct `tty_title` takes at most 256 bytes, thoth's cap. `tty_clipboard_set` streams in 48-byte pieces, so its
   payload has no cap.
 - **`tty_sgr_list_buf(buf, pos, codes, n)`** takes an i64 array, the shape
   commandress builds its codes in. It accepts 1–16 codes, each in [0, 999], and

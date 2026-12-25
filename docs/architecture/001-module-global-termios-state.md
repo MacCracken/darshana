@@ -33,8 +33,10 @@ documented around.
 **A mode call on a different fd is refused with -1.** Not queued, not silently
 accepted. Overwriting `_tty_saved` would strand the first fd with no way back —
 its cooked-mode state would be gone. A repeat on the *same* fd in the same mode
-is an idempotent success, because there is nothing to lose; a call in another
-mode on the same fd switches modes, re-deriving from `_tty_saved`, which is never
+is an idempotent success, because there is nothing to lose. It is a true no-op:
+it does not look at the terminal, so it does not put raw mode back after
+something else changed it, and a repeated `tty_echo_off` discards no input. A
+call in another mode on the same fd switches modes, re-deriving from `_tty_saved`, which is never
 overwritten while the slot is held. So `tty_cooked()` restores the state from
 before the FIRST mode call, whatever sequence of modes followed.
 
@@ -47,6 +49,13 @@ the terminal exactly as it is, so it belongs only after a `tty_cooked()` that
 returned -1. Through 1.2.1 there was no public reset, deliberately: every
 consumer's answer to a failed restore was to exit. It shipped with the rest of
 the 1.3.0 candidate set ([ADR 0005](../adr/0005-candidates-ahead-of-second-consumer.md)).
+
+**The slot is taken before the terminal changes** (1.8.1), and given back if the
+change fails. A signal handler that calls `tty_cooked()` in between therefore
+restores the terminal; taken after, as through 1.8.0, it found a free slot and
+left the terminal raw. `_tty_turn` goes up each time a call takes the slot or
+`tty_cooked()` frees it, so the interrupted call sees that a handler did either.
+It then makes its change again, because it cannot tell which of the two came last.
 
 **Do not retry `tty_cooked()` after the raw fd has been closed and reissued.**
 The fd number may now belong to something else, and the retry would write a dead
@@ -75,6 +84,8 @@ belongs to the console, so another fd on the console is still refused while the
 slot is held, as a second fd on the same Linux terminal would be. One thing
 differs and is agnos's, not darshana's: the kernel clears the mode when its
 holder dies, so a stranded slot cannot leave the console dark past the process.
+The holder is whoever set the bit last, so since 1.8.1 `tty_echo_off` does not
+set it again when another process already has.
 
 ## The literal `60`, in three places
 

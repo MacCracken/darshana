@@ -1,0 +1,104 @@
+# The whole public surface, named once each with every argument written out
+# (v1.8.1). Nothing here ever runs: compiling it is the test. The smoke-binary,
+# aarch64 and agnos gates build it for their target with warnings fatal, so a
+# public symbol that is missing on one target, or whose argument count moved,
+# fails there instead of in a consumer's build. scripts/smoke.sh checks that
+# every name in its two lists appears below.
+#
+# A new symbol adds a line. Changing or deleting one of these lines is a
+# breaking change (ADR 0003): it needs a major, not an edit here.
+#
+# It includes the bundle, which is what a consumer compiles: run
+# `cyrius distlib` after a change in src/.
+
+include "dist/darshana.cyr"
+
+fn surface() {
+    # termios.cyr
+    tio_load32(0, 0);
+    tio_store32(0, 0, 0);
+    tty_raw(0);
+    tty_raw_nonblock(0);
+    tty_echo_off(0);
+    tty_flush_input(0);
+    tty_cooked();
+    tty_forget();
+    tty_isatty(0);
+    tty_isatty_is_per_fd();
+    tty_winsize(0, 0, 0);
+    tty_winsize_or(0, 0, 0, 0, 0);
+    tty_winsize_px(0, 0, 0, 0, 0);
+    tty_open_signalfd(0);
+    tty_read_signal(0);
+    tty_close_signalfd(0, 0);
+
+    # ansi.cyr
+    tty_alt_enter();
+    tty_alt_leave();
+    tty_clear();
+    tty_clear_to_eol();
+    tty_clear_to_eol_buf(0, 0);
+    tty_clear_to_eos();
+    tty_cursor_hide();
+    tty_cursor_show();
+    tty_cursor_home();
+    tty_cursor_save();
+    tty_cursor_restore();
+    tty_mouse_enable();
+    tty_mouse_disable();
+    tty_paste_enable();
+    tty_paste_disable();
+    tty_title(0, 0);
+    tty_title_buf(0, 0, 0, 0);
+    tty_clipboard_set(0, 0);
+    tty_clipboard_buf(0, 0, 0, 0);
+    tty_sgr(0);
+    tty_sgr_buf(0, 0, 0);
+    tty_sgr_list(0, 0);
+    tty_sgr_list_buf(0, 0, 0, 0);
+    tty_sgr_reset();
+    tty_sgr_reset_buf(0, 0);
+    tty_sgr_len(0, 0, 0, 0);
+    tty_sgr_strip_buf(0, 0, 0, 0);
+    tty_fg_rgb(0, 0, 0);
+    tty_bg_rgb(0, 0, 0);
+    tty_fg_rgb_buf(0, 0, 0, 0, 0);
+    tty_bg_rgb_buf(0, 0, 0, 0, 0);
+    tty_fg_256_buf(0, 0, 0);
+    tty_bg_256_buf(0, 0, 0);
+
+    # cursor.cyr
+    tty_dec_buf(0, 0, 0);
+    tty_move(0, 0);
+    tty_move_buf(0, 0, 0, 0);
+    tty_cursor_up(0);
+    tty_cursor_down(0);
+    tty_scroll_region(0, 0);
+    tty_scroll_region_reset();
+
+    # sanitize.cyr
+    tty_sanitize_buf(0, 0, 0, 0, 0, 0);
+    tty_has_ctl(0, 0, 0, 0);
+
+    # Constants. Their values are asserted in tests/darshana.tcyr.
+    var c = TIO_ECHO | TIO_ICANON | TIO_ISIG | TIO_IEXTEN | TIO_ICRNL | TIO_IXON | TIO_OPOST;
+    c = c | TIO_CSIZE | TIO_CS8 | TIO_BRKINT | TIO_INPCK | TIO_ISTRIP;
+    c = c | TIO_CC_BASE | TIO_VTIME | TIO_VMIN | TIO_BUF_SIZE;
+    c = c | TTY_SIGMASK_EXIT | TTY_SIGMASK_WINCH | TTY_SIGMASK_PIPE;
+    c = c | TTY_FG_BLACK | TTY_FG_RED | TTY_FG_GREEN | TTY_FG_YELLOW;
+    c = c | TTY_FG_BLUE | TTY_FG_MAGENTA | TTY_FG_CYAN | TTY_FG_WHITE;
+    c = c | TTY_FG_BRIGHT_BLACK | TTY_FG_BRIGHT_RED | TTY_FG_BRIGHT_GREEN | TTY_FG_BRIGHT_YELLOW;
+    c = c | TTY_FG_BRIGHT_BLUE | TTY_FG_BRIGHT_MAGENTA | TTY_FG_BRIGHT_CYAN | TTY_FG_BRIGHT_WHITE;
+    c = c | TTY_BG_BLACK | TTY_BG_RED | TTY_BG_GREEN | TTY_BG_YELLOW;
+    c = c | TTY_BG_BLUE | TTY_BG_MAGENTA | TTY_BG_CYAN | TTY_BG_WHITE;
+    c = c | TTY_BG_BRIGHT_BLACK | TTY_BG_BRIGHT_RED | TTY_BG_BRIGHT_GREEN | TTY_BG_BRIGHT_YELLOW;
+    c = c | TTY_BG_BRIGHT_BLUE | TTY_BG_BRIGHT_MAGENTA | TTY_BG_BRIGHT_CYAN | TTY_BG_BRIGHT_WHITE;
+    c = c | TTY_SGR_BOLD | TTY_SGR_DIM | TTY_SGR_UNDERLINE | TTY_SGR_REVERSE;
+    c = c | TTY_SANITIZE_UTF8 | TTY_SANITIZE_LATIN1 | TTY_KEEP_TAB | TTY_KEEP_LF;
+    #ifdef CYRIUS_TARGET_LINUX
+    c = c | TCGETS | TCSETS | TIOCGWINSZ;    # ioctl requests: AGNOS has no ioctl
+    #endif
+    return c;
+}
+
+syscall(SYS_EXIT, 0);

@@ -12,11 +12,28 @@
 
 ## 1.8.x — patch
 
-**Nothing is open.**
+**One item waits on an owner decision**; nothing else is open.
+
+- **Pin the toolchain tarball's hash.** On a fresh CI runner the only check on the
+  cyrius tarball is a SHA-256 from the same release, because the installer verifies
+  the Ed25519 signature only where an earlier install left a verifier. A hash kept in
+  this repository would close that. It changes CI alone, and is one more line to move
+  with the toolchain. Found in the
+  [1.8.1 audit](../audit/2026-12-24-audit.md).
 
 ## 1.x.0 — minor (additive; consumer-driven)
 
-**Nothing is queued.** 1.3.0 shipped every candidate the 2026-10-12 surveys
+**One candidate, asked for by no consumer yet.**
+
+- **Raw mode leaves three input translations on.** `tty_raw` clears `BRKINT`,
+  `ICRNL`, `INPCK`, `ISTRIP` and `IXON`, but not `IGNCR`, `INLCR`, `PARMRK` or
+  `IGNBRK`, which cfmakeraw(3) clears too. A terminal that starts with `IGNCR`
+  set (`stty igncr`) never delivers Enter in raw mode; `INLCR` turns LF into CR;
+  `PARMRK` doubles byte 0xFF. Found in the 1.8.1 audit. Such terminals are
+  unusual, and the fix changes the termios state raw mode leaves, so it is not
+  a patch.
+
+1.3.0 shipped every candidate the 2026-10-12 surveys
 found ([ADR 0005](../adr/0005-candidates-ahead-of-second-consumer.md)), 1.4.0
 the SGR scanner anuenue proposed ([ADR 0006](../adr/0006-sgr-scanner.md)),
 1.5.0 the AGNOS arms agnos 1.57.13 unblocked

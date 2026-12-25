@@ -20,7 +20,7 @@
 #
 #     [deps.darshana]
 #     git     = "https://github.com/MacCracken/darshana.git"
-#     tag     = "1.7.1"
+#     tag     = "1.8.1"
 #     modules = ["dist/darshana.cyr"]
 #
 # and then writes `include "lib/darshana.cyr"` after `cyrius deps`.
@@ -36,31 +36,18 @@ include "src/main.cyr"
 # epoll loop wires the signalfd into that instead; darshana does not care
 # which readiness mechanism you use.
 #
-# The syscall differs per ARCHITECTURE, not just per number (v1.1.4):
-# x86_64 has poll(2) = 7; aarch64 has no poll at all, only ppoll. Through
-# v1.1.3 this example declared `EX_SYS_POLL = 7` for both, and worked on
-# aarch64 only because the compiler happens to translate x86_64's 7 into
-# ppoll there. Do not write aarch64's native ppoll number (73) by hand
-# either: the backend rewrites some x86_64 numbers, and x86_64's 73 is
-# flock — which is why the stdlib spells aarch64 ppoll as the private
-# alias SYS_PPOLL. Use the stdlib's constant wherever one exists.
-#ifdef CYRIUS_ARCH_X86
-var EX_SYS_POLL = 7;
-#endif
+# SYS_POLL is the stdlib's constant, right on both architectures (aarch64
+# has no poll(2), so the compiler routes it to ppoll there). Take a syscall
+# number from the stdlib wherever it has one: a number written by hand is
+# right for one architecture.
 var EX_POLLIN   = 1;
 
 # Block until stdin or the signalfd is readable. Returns the ready count,
 # or a negative errno.
 fn ex_wait(pfds, nfds) {
-#ifdef CYRIUS_ARCH_X86
-    return syscall(EX_SYS_POLL, pfds, nfds, 0 - 1);      # -1 = no timeout
-#endif
-#ifdef CYRIUS_ARCH_AARCH64
-    return syscall(SYS_PPOLL, pfds, nfds, 0, 0, 0);      # NULL timeout = none
-#endif
+    return syscall(SYS_POLL, pfds, nfds, 0 - 1);         # -1 = no timeout
 }
 
-# struct pollfd { i32 fd; i16 events; i16 revents; } — 8 bytes.
 # NUL-terminated write to fd 1. The stdlib `print` takes an explicit
 # length; this saves counting bytes by hand in the draw routine.
 fn ex_print(str) {
@@ -70,6 +57,7 @@ fn ex_print(str) {
     return 0;
 }
 
+# struct pollfd { i32 fd; i16 events; i16 revents; } — 8 bytes.
 fn ex_pollfd_set(buf, slot, fd, events) {
     var off = slot * 8;
     store8(buf + off,     fd & 0xFF);
@@ -114,8 +102,8 @@ fn ex_pollfd_revents(buf, slot) {
 #                           default action — for TTY_SIGMASK_EXIT, death
 #                           — so it must come after the terminal is back.
 #
-# Every step is idempotent, so calling this from two different exit
-# paths is safe. That is deliberate — see ADR 0002.
+# Call it ONCE. tty_cooked() may be repeated; tty_close_signalfd() may
+# not: a second call closes whatever has been given that fd number since.
 fn ex_teardown(sfd, mask) {
     tty_cooked();
     tty_cursor_show();
@@ -128,7 +116,10 @@ fn ex_teardown(sfd, mask) {
 fn ex_draw(frame) {
     var rows = 0;
     var cols = 0;
-    if (tty_winsize(0, &rows, &cols) < 0) { rows = 24; cols = 80; }
+    # Of fd 1, where the drawing goes. Not `tty_winsize`: a pty whose size was
+    # never set answers it with 0 and 0 x 0, and row 0 is no place to draw.
+    # This falls back on that too.
+    tty_winsize_or(1, &rows, &cols, 24, 80);
 
     tty_clear();
     tty_move(1, 1);
@@ -237,24 +228,13 @@ fn main() {
 
             if (sfd >= 0) {
                 if ((ex_pollfd_revents(&pfds, 1) & EX_POLLIN) != 0) {
-                    # A signalfd_siginfo is 128 bytes; we only need to
-                    # know that SOMETHING arrived, then re-read the
-                    # window size. A consumer that must distinguish
-                    # WINCH from TERM reads the full struct and checks
-                    # its ssi_signo field at offset 0.
-                    var sig[128];
-                    var sn = sys_read(sfd, &sig, 128);
-                    if (sn > 0) {
-                        var signo = load8(&sig);
-                        # SIGWINCH = 28 — redraw at the new size.
-                        if (signo == 28) {
-                            frame = frame + 1;
-                            ex_draw(frame);
-                        } else {
-                            # HUP/INT/TERM — leave the loop and restore.
-                            running = 0;
-                        }
-                    }
+                    # SIGWINCH = 28: redraw at the new size. Anything else is
+                    # HUP/INT/TERM (or a failed read): leave the loop and
+                    # restore.
+                    if (tty_read_signal(sfd) == 28) {
+                        frame = frame + 1;
+                        ex_draw(frame);
+                    } else { running = 0; }
                 }
             }
         }

@@ -1,6 +1,6 @@
 # ADR 0002 — Termios state-restore is a consumer responsibility
 
-**Status**: Accepted (amended 2026-06-10 for v0.7.0 — see Amendments)
+**Status**: Accepted (amended for v0.7.0, v1.1.4 and v1.8.1 — see Amendments)
 **Date**: 2026-05-20
 **Deciders**: project owner
 
@@ -113,7 +113,9 @@ What darshana does **not** do:
   primitives needed to make consumer-side restore *reliable*. A
   consumer that does the simplest possible thing — `atexit { tty_cooked();
   tty_alt_leave(); tty_cursor_show(); }` plus a signalfd loop on
-  `TTY_SIGMASK_EXIT` — is fully covered.
+  `TTY_SIGMASK_EXIT` — is fully covered in raw mode. (At a `tty_echo_off`
+  prompt the terminal still turns Ctrl-\ into SIGQUIT, which that mask
+  does not hold: see the v1.8.1 amendment.)
 - No hidden ordering between darshana's `atexit` and the consumer's
   `atexit`. Hidden ordering is exactly the kind of bug that bites at
   3am.
@@ -210,6 +212,33 @@ sequence this ADR recommended could itself strand the terminal:
 - **The block is inherited by children.** `SIG_BLOCK` survives fork and
   execve; `SFD_CLOEXEC` covers only the fd. A consumer that spawns a pager,
   editor or shell while a signalfd is live must unblock in the child.
+
+**2026-12-24 (v1.8.1).** Two more hazards written down, and one closed. The
+decision and the sequence are unchanged.
+
+- **From a background process group, the sequence can stop the process.** The
+  kernel answers a terminal mode change there with SIGTTOU, whose default stops
+  the caller inside the ioctl. A TUI whose shell has taken the terminal back
+  and which then gets SIGTERM stops in `tty_cooked()` and never exits. thoth
+  found this for itself in 0.63.2. A consumer that can be in the background
+  when it tears down calls `tcgetpgrp(fd)` first, and skips `tty_cooked()` if
+  that succeeds and is not `getpgrp()`: by then the terminal's mode is the
+  shell's. (If it fails, `fd` is not the controlling terminal, no SIGTTOU is
+  sent, and `tty_cooked()` should run.)
+  darshana does not block SIGTTOU itself, because that would write its saved
+  state over the shell's live terminal.
+- **A `tty_echo_off` prompt needs SIGQUIT in the mask too.** Raw mode turns the
+  terminal's signal keys off; echo-off leaves them on, since the user is still
+  editing a line. Ctrl-C and Ctrl-\ at the prompt end the process with the
+  echo off unless SIGINT and SIGQUIT are routed first, for instance through a
+  signalfd on `TTY_SIGMASK_EXIT | 0x4` on Linux.
+- **The handler gap is closed.** This ADR says `tty_cooked()` can be called from
+  a consumer's signal handler. Through 1.8.0 a handler that ran between the
+  mode change and the flag that records it found the slot free, did nothing,
+  and left the terminal raw. The slot is now taken before the terminal changes,
+  and if a handler entered or left a mode and returned, the change is made
+  again: when the call answers 0, the terminal and the slot agree. So a handler
+  that returns has not ended raw mode; the program tears down after it.
 
 ## References
 

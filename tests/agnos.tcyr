@@ -109,6 +109,8 @@ fn main() {
     test_group("AGNOS arm — no-termios contract");
     assert_eq(tty_raw(0), 0 - 1, "tty_raw always -1 on AGNOS (no termios)");
     assert_eq(tty_raw(1), 0 - 1, "tty_raw is fd-independent on AGNOS");
+    # v1.8.1 — a 0 here would tell the caller it is in raw mode.
+    assert_eq(tty_raw_nonblock(0), 0 - 1, "tty_raw_nonblock is -1 too");
     assert_eq(tty_cooked(), 0, "tty_cooked is an idempotent no-op success");
     assert_eq(tty_cooked(), 0, "tty_cooked stays 0 when called again");
     assert_eq(tty_forget(), 0, "tty_forget with nothing held is 0");
@@ -125,6 +127,8 @@ fn main() {
     # v1.8.0 — tty_winsize's channel query; the console's grid is the answer.
     assert_eq(_agnos_chan_grid(0 - 1), 0 - 1, "_agnos_chan_grid(-1) is -1");
     assert_eq(_agnos_chan_grid(1 << 32), 0 - 1, "_agnos_chan_grid(2^32) is -1");
+    # v1.8.1 — it asks the kernel what the fd is, so it probes too.
+    assert_eq(tty_read_signal(1 << 32), 0 - 1, "tty_read_signal(2^32) is -1");
     assert_eq(_agnos_tty_calls, 0, "and none of them asked the kernel");
 
     # v1.5.0 — a kernel older than agnos 1.57.13 has neither call. With the

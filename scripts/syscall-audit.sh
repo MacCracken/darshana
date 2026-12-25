@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # darshana syscall allowlist — v0.9.4, hardened v1.0.2 and v1.1.1.
 #
-# darshana's entire surface is raw `syscall(...)`, so a DENYLIST can only
-# ever catch the sinks someone thought to write down. Through v0.9.2 the
+# Every kernel call darshana makes is a stdlib wrapper, and a DENYLIST can
+# only ever catch the sinks someone thought to write down. Through v0.9.2 the
 # CI rule matched named stdlib wrappers only (`sys_system`, `sys_exec*`),
 # which meant a raw `syscall(57)` / `syscall(59, path, 0, 0)` fork+exec
 # pair scored zero hits and the job exited green. v0.9.3 widened the
@@ -51,6 +51,13 @@
 # an allowlisted name could be re-bound by a parameter or a local. Each
 # is now a `--self-test` probe that checks for its own failure message.
 #
+# v1.8.1 closed two more. An `asm` block in src/ or an example fails: it can
+# issue any syscall, and nothing here reads machine code. And the declaration
+# rule was turned round. It used to look for ungated declarations of one form,
+# `var NAME = <integer>;`, so `const`, an enum member, a typed or computed
+# value, or a second declaration on a line passed. It now starts from the
+# names `syscall(` is given and accounts for each one.
+#
 # `--self-test` proves the gate can actually fail, by planting each of the
 # bypasses above plus a plain fork+exec and asserting all are REJECTED — and
 # that an allowlisted wrapper and a per-arch constant are still ACCEPTED, so
@@ -71,7 +78,8 @@ ALLOWED_SYSCALLS=""
 # Stdlib `sys_*` / file helpers darshana is permitted to call. These are
 # thin syscall wrappers; the same allowlist discipline applies.
 #   sys_write         every fd-1 escape emitter (both arms)
-#   sys_ioctl         termios TCGETS/TCSETS + TIOCGWINSZ (Linux arm)
+#   sys_ioctl         termios TCGETS/TCSETS/TCFLSH, TIOCGWINSZ and
+#                     KDGKBTYPE (Linux arm)
 #   sys_sigprocmask   block/unblock the signalfd mask (both arms). NOTE: the
 #   sys_signalfd      create the signalfd (both arms)     Linux pair are bare
 #                     passthroughs returning -errno, not -1; darshana
@@ -99,9 +107,8 @@ BUILTINS="syscall load8 load16 load32 load64 store8 store16 store32 store64 if w
 # platform gates (60 is exit on x86_64 Linux, but `winsize` on AGNOS).
 # Examples additionally exit and poll, which the library itself never does.
 #   SYS_EXIT      the example is a program, not a library; it exits
-#   EX_SYS_POLL   the example's own poll(2) constant (x86_64 only)
-#   SYS_PPOLL     the stdlib's aarch64 ppoll — aarch64 has no poll(2)
-ALLOWED_SYSCALLS_EXAMPLES="$ALLOWED_SYSCALLS SYS_EXIT EX_SYS_POLL SYS_PPOLL"
+#   SYS_POLL      the example's wait for a key or a signal
+ALLOWED_SYSCALLS_EXAMPLES="$ALLOWED_SYSCALLS SYS_EXIT SYS_POLL"
 # Examples print; the library never does.
 ALLOWED_WRAPPERS_EXAMPLES="$ALLOWED_WRAPPERS print println fmt_int sys_read"
 
@@ -147,6 +154,12 @@ audit_dir() {
     [ -e "$1" ] || return 0
     _norm=$(normalize "$@")
     reject_expressions "$_dir/" "$_norm"
+
+    if printf '%s\n' "$_norm" | grep -qE '\basm\b'; then
+        note "FAIL: $_dir/ has an asm block, which can issue any syscall unseen."
+        note "  Call a stdlib wrapper instead."
+        fail=1; _dir_fail=1
+    fi
 
     # An allowlisted syscall NAME may not be re-bound: as a fn parameter, or
     # as a local `var` inside a body. Either way the call site still reads
@@ -286,26 +299,50 @@ audit_no_literals() {
             done
     done
 
-    # The declaration half: every NAME used as a syscall number that the
-    # corpus itself declares (`var NAME = <integer>;`) must have every one of
-    # its declarations inside an arch / AGNOS-target gate. A name the corpus
-    # never declares comes from the stdlib, which is arch-aware.
+    # The declaration half: every NAME used as a syscall number and given a
+    # numeric value in the corpus — `var`, `const` or enum member, typed or
+    # not — must have every one of those inside an arch / AGNOS-target gate. A
+    # name the corpus never gives a value must be the stdlib's, which is
+    # arch-aware: a SYS_* that lib/ defines. (Anything else is a parameter, an
+    # alias or a computed value, and its number is written somewhere else.)
     _used=$(for _f in $_files; do first_args "$(normalize "$_f")"; done \
             | grep -xE '[A-Za-z_][A-Za-z0-9_]*' | sort -u || true)
-    _ungated=$(awk '
+    _decls=$(awk -v used="$(echo $_used)" '
+        BEGIN { nu = split(used, u, " ") }
         FNR == 1 { depth = 0 }
         /^[[:space:]]*#ifdef[[:space:]]+/  { depth++; g[depth] = ($2 ~ /^CYRIUS_(ARCH_X86|ARCH_AARCH64|TARGET_AGNOS)$/); next }
         /^[[:space:]]*#ifndef[[:space:]]+/ { depth++; g[depth] = 0; next }
         /^[[:space:]]*#else/               { g[depth] = 0; next }
         /^[[:space:]]*#endif/              { if (depth > 0) depth--; next }
-        /^[[:space:]]*var[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*(0x[0-9A-Fa-f]+|[0-9]+)[[:space:]]*;/ {
-            name = $2; sub(/=.*/, "", name)
+        {
+            sub(/#.*/, ""); $0 = " " $0
             gated = 0; for (i = 1; i <= depth; i++) if (g[i]) gated = 1
-            if (!gated) print name "\t" FILENAME ":" FNR
+            for (i = 1; i <= nu; i++)
+                if (match($0, "[^A-Za-z0-9_]" u[i] "[[:space:]]*(:[^=;(){}]*)?=[^=;}]*")) {
+                    v = substr($0, RSTART, RLENGTH); sub(/^[^=]*=/, "=", v)
+                    if (v ~ /[^A-Za-z0-9_][0-9]/) print u[i] "\t" (gated ? "gated" : FILENAME ":" FNR)
+                }
         }' $_files)
     for _nm in $_used; do
-        _bad=$(printf '%s\n' "$_ungated" | awk -F'\t' -v n="$_nm" '$1 == n { print $2 }')
+        _bad=$(printf '%s\n' "$_decls" | awk -F'\t' -v n="$_nm" '$1 == n { print $2 }')
+        case "$_nm:$_bad" in
+            SYS_*:)
+                grep -qrE "(^|[^A-Za-z0-9_])$_nm *(: *[a-z0-9]+ *)?=" lib/ || {
+                    note "FAIL: '$_nm' is used as a syscall number, but the stdlib does not"
+                    note "  define it and nothing here gives it a number. Name the constant."
+                    fail=1
+                    _any=1
+                }
+                ;;
+            *:)
+                note "FAIL: '$_nm' is used as a syscall number, but is neither a stdlib"
+                note "  SYS_ constant nor declared here. Name the constant at the call."
+                fail=1
+                _any=1
+                ;;
+        esac
         for _where in $_bad; do
+            [ "$_where" != "gated" ] || continue
             note "FAIL: $_where declares syscall number '$_nm' outside an arch gate."
             note "  This is the v0.9.2 shape: a named constant is still a literal for"
             note "  ONE architecture. Prefer the stdlib's constant; otherwise declare it"
@@ -382,6 +419,11 @@ if [ "${1:-}" = "--self-test" ]; then
     expect_reject "allowlisted name shadowed by a local (v1.1.4)" "with a local var" "$0" --examples-rules "$tmp/src"
     put src probe.cyr 'fn f() { syscall(1, 1, "x", 1); return 0; }'
     expect_reject "raw write  syscall(1, ...) in src/ (v1.2.1)" "$ALLOW" "$0" "$tmp/src"
+    put src probe.cyr 'fn f() {
+    asm { 0x0F; 0x05; }
+    return 0;
+}'
+    expect_reject "an asm block (v1.8.1)" "has an asm block" "$0" "$tmp/src"
     put src probe.cyr 'fn f() { sys_write(1, "x", 1); return 0; }'
     expect_accept "sys_write wrapper (not over-strict)" "$0" "$tmp/src"
 
@@ -400,6 +442,17 @@ fn f() { return syscall(SYS_IOCTL_X, 0, 0, 0); }'
     put corpus probe.tcyr 'var T_SYS = 35;
 fn t() { return syscall(T_SYS, 0); }'
     expect_reject "ungated named constant in a test (v1.1.4)" "outside an arch gate" "$0" --corpus "$tmp/corpus"
+    # Every other way to give a name a number (v1.8.1).
+    for _decl in 'const P_SYS = 35;' 'enum PSys { P_SYS = 35; }' 'var P_SYS: i64 = 35;' \
+                 'var P_SYS = (35);' 'var P_SYS = 30 + 5;' 'var A_ = 1; var P_SYS = 35;'; do
+        put corpus probe.cyr "$_decl
+fn f() { return syscall(P_SYS, 0); }"
+        expect_reject "ungated  $_decl" "outside an arch gate" "$0" --corpus "$tmp/corpus"
+    done
+    put corpus probe.cyr 'fn f(nr) { return syscall(nr, 0); }'
+    expect_reject "a number passed in as a parameter (v1.8.1)" "neither a stdlib" "$0" --corpus "$tmp/corpus"
+    put corpus probe.cyr 'fn f() { return syscall(SYS_NOT_THERE, 0); }'
+    expect_reject "a SYS_ name the stdlib does not define (v1.8.1)" "but the stdlib does not" "$0" --corpus "$tmp/corpus"
     put corpus probe.cyr '#ifdef CYRIUS_ARCH_X86
 var P_SYS = 35;
 #endif

@@ -22,7 +22,7 @@ pass() { echo "  ok: $1"; }
 
 # ============================================================
 # Smoke binary — proves the include chain compiles end-to-end
-# and `tty_*` symbols link from the three sub-modules.
+# and `tty_*` symbols link from the src/ modules.
 # ============================================================
 echo "[smoke] binary"
 
@@ -104,10 +104,20 @@ for fn in $actual_fns; do
 done
 pass "required_syms covers every public fn symbol in dist ($(echo "$actual_fns" | wc -w) total — no lag)"
 
+# The checks here and below read a constant as one `var` or `const` to a
+# line, so a top-level line in any other form fails instead of passing
+# unread (v1.8.1): through 1.8.0 a public `const`, or an `enum` member,
+# shipped unlisted. An include may name only lib/: a consumer has no other
+# file of ours, and no scan reads one.
+odd=$(grep -nvE '^($|#|[[:space:]]|\}[[:space:]]*(#.*)?$|include "lib/|fn [A-Za-z_][^{}]*\{[[:space:]]*(#.*)?$|(var|const) ([^;"]|"([^"\]|\\.)*")*;[[:space:]]*(#.*)?$)' dist/darshana.cyr || true)
+odd="$odd$(grep -nE '^[[:space:]][^#]*\}[[:space:]]*(var|const|enum|fn)[[:space:]]' dist/darshana.cyr || true)"
+[ -z "$odd" ] || fail "dist/darshana.cyr has a top-level line the surface checks cannot read — declare constants as \`const NAME = value;\`, one to a line, give a function's braces their own line ends, and include only from lib/:
+$odd"
+
 required_flags="TCGETS TCSETS TIO_ECHO TIO_ICANON TIO_ISIG TIO_IEXTEN TIO_ICRNL TIO_IXON TIO_OPOST TIO_CSIZE TIO_CS8 TIO_BRKINT TIO_INPCK TIO_ISTRIP TIO_CC_BASE TIO_VTIME TIO_VMIN TIO_BUF_SIZE TIOCGWINSZ TTY_SIGMASK_EXIT TTY_SIGMASK_WINCH TTY_FG_BLACK TTY_FG_RED TTY_FG_GREEN TTY_FG_YELLOW TTY_FG_BLUE TTY_FG_MAGENTA TTY_FG_CYAN TTY_FG_WHITE TTY_FG_BRIGHT_BLACK TTY_FG_BRIGHT_RED TTY_FG_BRIGHT_GREEN TTY_FG_BRIGHT_YELLOW TTY_FG_BRIGHT_BLUE TTY_FG_BRIGHT_MAGENTA TTY_FG_BRIGHT_CYAN TTY_FG_BRIGHT_WHITE TTY_SGR_BOLD TTY_SGR_DIM TTY_SGR_UNDERLINE TTY_SGR_REVERSE TTY_SANITIZE_UTF8 TTY_SANITIZE_LATIN1 TTY_KEEP_TAB TTY_KEEP_LF TTY_SIGMASK_PIPE TTY_BG_BLACK TTY_BG_RED TTY_BG_GREEN TTY_BG_YELLOW TTY_BG_BLUE TTY_BG_MAGENTA TTY_BG_CYAN TTY_BG_WHITE TTY_BG_BRIGHT_BLACK TTY_BG_BRIGHT_RED TTY_BG_BRIGHT_GREEN TTY_BG_BRIGHT_YELLOW TTY_BG_BRIGHT_BLUE TTY_BG_BRIGHT_MAGENTA TTY_BG_BRIGHT_CYAN TTY_BG_BRIGHT_WHITE"
 for flag in $required_flags; do
-    grep -qE "^var ${flag} " dist/darshana.cyr \
-        || fail "dist/darshana.cyr missing 'var ${flag}' (cyim API contract)"
+    grep -qE "^(var|const) ${flag} " dist/darshana.cyr \
+        || fail "dist/darshana.cyr missing the constant '${flag}' (cyim API contract)"
 done
 pass "all $(echo "$required_flags" | wc -w) TIO_* / TIOC* / TTY_* constants present in dist"
 
@@ -121,12 +131,12 @@ pass "all $(echo "$required_flags" | wc -w) TIO_* / TIOC* / TTY_* constants pres
 # Not hypothetical in this toolchain: darshana's own v0.9.2 SYS_IOCTL
 # bug was a shipped constant silently shadowing a stdlib value.
 # v1.1.4: any non-underscore `var`, lowercase included — `var tty_last_sgr`
-# used to slip past an uppercase-only pattern.
-actual_vars=$(grep -oE '^var [A-Za-z][A-Za-z0-9_]*' dist/darshana.cyr | awk '{print $2}' | sort -u)
+# used to slip past an uppercase-only pattern. v1.8.1: `const` too.
+actual_vars=$(grep -oE '^(var|const) [A-Za-z][A-Za-z0-9_]*' dist/darshana.cyr | awk '{print $2}' | sort -u)
 for v in $actual_vars; do
     case " $required_flags " in
         *" $v "*) : ;;
-        *) fail "dist/darshana.cyr exports 'var ${v}' but required_flags omits it (constant surface check lagging dist — add it here, or underscore-privatize the constant)" ;;
+        *) fail "dist/darshana.cyr exports the constant '${v}' but required_flags omits it (constant surface check lagging dist — add it here, or underscore-privatize the constant)" ;;
     esac
 done
 pass "required_flags covers every public constant in dist ($(echo "$actual_vars" | wc -w) total — no lag)"
@@ -150,16 +160,29 @@ for n in $adr_fns; do
     grep -qE "^fn ${n}\(" dist/darshana.cyr || fail "ADR 0003 freezes 'fn ${n}', but dist/darshana.cyr does not define it — renaming or removing a frozen fn needs a major (ADR 0003)"
 done
 for n in $adr_consts; do
-    grep -qE "^var ${n} " dist/darshana.cyr || fail "ADR 0003 freezes 'var ${n}', but dist/darshana.cyr does not define it — needs a major (ADR 0003)"
+    grep -qE "^(var|const) ${n} " dist/darshana.cyr || fail "ADR 0003 freezes the constant '${n}', but dist/darshana.cyr does not define it — needs a major (ADR 0003)"
 done
 # Symbols added since 1.0 are frozen from their release too (the ADR's
 # third table). Each must still be in dist, as a fn or a constant.
 adr_added=$(adr_names '^### Added since 1.0')
 [ -n "$adr_added" ] || fail "ADR 0003's 'Added since 1.0' table lists no names"
 for n in $adr_added; do
-    grep -qE "^(fn ${n}\(|var ${n} )" dist/darshana.cyr || fail "ADR 0003 records '${n}' as added and frozen, but dist/darshana.cyr does not define it — needs a major"
+    grep -qE "^(fn ${n}\(|(var|const) ${n} )" dist/darshana.cyr || fail "ADR 0003 records '${n}' as added and frozen, but dist/darshana.cyr does not define it — needs a major"
 done
-pass "every ADR 0003 frozen name is still in dist (29 fns, 37 constants, $(echo "$adr_added" | wc -w) added since 1.0)"
+# And the other way round (v1.8.1): a listed symbol the ADR never recorded is
+# frozen by nothing. programs/surface.cyr has to use every one too: built for
+# all three targets, it is what holds each symbol's argument count and its
+# AGNOS peer, which no list of names can.
+recorded=" $(echo $adr_fns $adr_consts $adr_added) "
+surface=$(sed 's/#.*//' programs/surface.cyr)
+for n in $required_syms $required_flags; do
+    case "$recorded" in
+        *" $n "*) : ;;
+        *) fail "'${n}' is public, but no ADR 0003 table records it — add it to 'Added since 1.0'" ;;
+    esac
+    echo "$surface" | grep -qw "$n" || fail "programs/surface.cyr does not use '${n}' — add it there, with every argument"
+done
+pass "ADR 0003's names and the public surface agree (29 fns, 37 constants, $(echo "$adr_added" | wc -w) added since 1.0); programs/surface.cyr uses every one"
 
 # ============================================================
 # Stack-buffer budgets — v1.1.4. Every fixed-size stack buffer in src/
@@ -171,6 +194,10 @@ pass "every ADR 0003 frozen name is still in dist (29 fns, 37 constants, $(echo 
 # (shown in the 1.1.4 audit). Bidirectional: a stack buffer missing from
 # this list fails too, so a new one has to declare its worst case.
 #
+# v1.8.1: only `var NAME[BYTES];` can be sized here, so an array in any other
+# form fails, and so does an entry below that matches no buffer. Through 1.8.0
+# `var buf: u8[8];` was skipped, and tty_move's 14 bytes stopped being checked.
+#
 #   fn                  buffer  min  worst case
 #   _ansi_rgb_write     buf     19   CSI 38;2;255;255;255m
 #   tty_sgr             buf      6   ESC [ + 3 digits + m
@@ -178,6 +205,7 @@ pass "every ADR 0003 frozen name is still in dist (29 fns, 37 constants, $(echo 
 #   tty_scroll_region   buf     14   ESC [ + 5 digits + ; + 5 digits + r
 #   _cursor_rel         buf     22   ESC [ + 19 digits + final
 #   _tty_set_mode       work    60   TIO_BUF_SIZE (the copy loop runs to it)
+#   _tty_is_vt          kb       1   KDGKBTYPE answers one char
 #   tty_sgr_list        buf     66   ESC [ + 16 x (3 digits + ;/m)
 #   tty_title           buf    261   ESC ] 0 ; + 256 title bytes + BEL
 #   tty_clipboard_set   chunk   64   base64 of one 48-byte piece
@@ -192,14 +220,24 @@ pass "every ADR 0003 frozen name is still in dist (29 fns, 37 constants, $(echo 
 #   tty_read_signal     rec      8   agnos record: 4 B, 8 B from mirshi < 1.12.2
 # ============================================================
 echo "[smoke] stack-buffer budgets"
-stack_budgets="_ansi_rgb_write:buf:19 tty_sgr:buf:6 tty_move:buf:14 tty_scroll_region:buf:14 _cursor_rel:buf:22 _tty_set_mode:work:60 tty_sgr_list:buf:66 tty_title:buf:261 tty_clipboard_set:chunk:64 tty_winsize:ws:8 tty_winsize_px:ws:8 tty_isatty:ws:8 tty_open_signalfd:mask:8 tty_open_signalfd:prev:8 tty_open_signalfd:added:8 tty_close_signalfd:mask:8 tty_read_signal:info:128 tty_read_signal:rec:8"
+stack_budgets="_ansi_rgb_write:buf:19 tty_sgr:buf:6 tty_move:buf:14 tty_scroll_region:buf:14 _cursor_rel:buf:22 _tty_set_mode:work:60 _tty_is_vt:kb:1 tty_sgr_list:buf:66 tty_title:buf:261 tty_clipboard_set:chunk:64 tty_winsize:ws:8 tty_winsize_px:ws:8 tty_isatty:ws:8 tty_open_signalfd:mask:8 tty_open_signalfd:prev:8 tty_open_signalfd:added:8 tty_close_signalfd:mask:8 tty_read_signal:info:128 tty_read_signal:rec:8"
 actual_bufs=$(awk '/^fn /{ f = $2; sub(/\(.*/, "", f) }
-    /^[[:space:]]+var [A-Za-z_][A-Za-z0-9_]*\[[0-9]+\];/ {
-        b = $2; n = b; sub(/\[.*/, "", b); sub(/.*\[/, "", n); sub(/\].*/, "", n)
-        print f ":" b ":" n
+    /^fn |^[[:space:]]/ {
+        sub(/#.*/, "")
+        while (match($0, /[^A-Za-z0-9_]var[[:space:]]+[^=;]*\[[^]]*\]/)) {
+            d = substr($0, RSTART + 4, RLENGTH - 4); $0 = substr($0, RSTART + RLENGTH)
+            gsub(/[[:space:]]/, "", d)
+            n = (d ~ /^[A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]$/) ? d : "?"
+            sub(/.*\[/, "", n); sub(/\]/, "", n); sub(/[^A-Za-z0-9_].*/, "", d)
+            print f ":" d ":" n
+        }
     }' src/*.cyr)
+for sb in $stack_budgets; do
+    echo "$actual_bufs" | grep -q "^${sb%:*}:" || fail "the stack budget '${sb}' matches no buffer in src/ — drop it, or fix its name"
+done
 for entry in $actual_bufs; do
     fb="${entry%:*}"; size="${entry##*:}"
+    [ "$size" != "?" ] || fail "stack buffer '${fb}' cannot be sized — declare it as 'var NAME[BYTES];', a decimal byte count"
     want=""
     for sb in $stack_budgets; do
         [ "${sb%:*}" = "$fb" ] && want="${sb##*:}"
@@ -207,6 +245,12 @@ for entry in $actual_bufs; do
     [ -n "$want" ] || fail "src/ declares stack buffer '${fb}' (${size} bytes) with no budget in scripts/smoke.sh — add it with its worst case"
     [ "$size" -ge "$want" ] || fail "stack buffer '${fb}' is ${size} bytes but its worst case is ${want}"
 done
+# tty_clipboard_set encodes a piece at a time: the piece length is a literal,
+# and its base64 (4 bytes for every 3) has to fit chunk[64].
+piece=$(sed -n '/^fn tty_clipboard_set(/,/^}/s/.*if (n > \([0-9]*\)) { n = \1; }.*/\1/p' src/ansi.cyr)
+[ -n "$piece" ] || fail "cannot read tty_clipboard_set's piece length — keep it a literal: 'if (n > N) { n = N; }'"
+[ $(( (piece + 2) / 3 * 4 )) -le 64 ] \
+    || fail "tty_clipboard_set's piece ('${piece}' bytes) does not fit chunk[64] as base64"
 grep -qE '^var _tty_saved\[([6-9][0-9]|[1-9][0-9]{2,})\];' src/termios.cyr \
     || fail "_tty_saved must hold TIO_BUF_SIZE (60) bytes"
 pass "every src/ stack buffer meets its documented worst case ($(echo "$actual_bufs" | wc -w) buffers)"
@@ -268,7 +312,7 @@ doc_gaps=$(awk '
     }
     blk=""; reset=0; prev="f"; next
 }
-/^var [A-Za-z]/ {
+/^(var|const) [A-Za-z]/ {
     cname=$2
     if ((reset || blk == "") && prev != "v") print "  no doc group:      " cname
     blk=""; reset=0; prev="v"; next
