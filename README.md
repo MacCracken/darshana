@@ -20,7 +20,7 @@ The TTY surface works on Linux and, since v0.9.0, fully on AGNOS — every sysca
 
 Start from [`docs/examples/raw_loop.cyr`](docs/examples/raw_loop.cyr) — the full raw-mode / alt-screen / signalfd / restore-on-every-exit-path shape, runnable.
 
-Consume it via `cyrius deps` against the `dist/darshana.cyr` bundle — no need to copy `cyim/src/tty.cyr` anymore. The bundle needs **cyrius ≥ 6.7.2** since 1.3.0 (it uses `const`); darshana itself is built and tested on the version pinned in [`cyrius.cyml`](cyrius.cyml). Bumping an existing dep: [`docs/guides/upgrading.md`](docs/guides/upgrading.md).
+Consume it via `cyrius deps` against the `dist/darshana.cyr` bundle — no need to copy `cyim/src/tty.cyr` anymore. The bundle needs **cyrius ≥ 6.7.2** since 1.3.0 (it uses `const`), and **≥ 6.7.22** for an AGNOS build since 1.8.0; darshana itself is built and tested on the version pinned in [`cyrius.cyml`](cyrius.cyml). Bumping an existing dep: [`docs/guides/upgrading.md`](docs/guides/upgrading.md).
 
 ## Build
 
@@ -59,7 +59,7 @@ Per-consumer pins are in [`state.md`](docs/development/state.md) § Consumers.
 | Cursor positioning, visibility, save/restore; scroll region | Render loop + frame scheduling |
 | Mouse-reporting and bracketed-paste enable/disable | Decoding the reports they produce (input) |
 | Window title (OSC 0, sanitized) and clipboard (OSC 52) | Color management: palettes, quantizers, `NO_COLOR`/`TERM` negotiation |
-| Window-size query (`TIOCGWINSZ` on Linux, `winsize`#60 on AGNOS), and the window's pixel size where the terminal reports it (`tty_winsize_px`) | Event/input dispatch system |
+| Window-size query (`TIOCGWINSZ` on Linux; on AGNOS the console's grid, or a terminal emulator window's own size), and the window's pixel size where the terminal reports it (`tty_winsize_px`) | Event/input dispatch system |
 | Signal delivery via `signalfd` — `tty_open_signalfd` / `tty_close_signalfd` / `tty_read_signal` + `TTY_SIGMASK_*` | Tab/window/pane management |
 | Making untrusted text safe for the terminal — `tty_sanitize_buf`, UTF-8 or Latin-1, and the reject-only `tty_has_ctl` ([ADR 0004](docs/adr/0004-output-sanitization.md)) | |
 | Reading SGR colour codes in text a program displays — `tty_sgr_len`, and `tty_sgr_strip_buf` to remove them in place, chunk by chunk ([ADR 0006](docs/adr/0006-sgr-scanner.md)) | |

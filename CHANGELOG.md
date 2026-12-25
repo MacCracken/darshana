@@ -4,6 +4,67 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-24
+
+A minor: **on AGNOS, `tty_winsize` and `tty_winsize_px` answer with a terminal
+emulator's own window size**, where they gave the framebuffer console's grid
+whatever `fd` was ([ADR 0010](docs/adr/0010-agnos-window-size.md)). No symbol is
+added, and Linux is untouched: a consumer that calls the modes, winsize and
+signalfd functions builds to the same bytes from the 1.7.1 and 1.8.0 bundles on
+x86_64 and aarch64, and all 20 digests are unchanged.
+
+⚠ **An AGNOS build now needs cyrius 6.7.22**, up from 6.7.11, for the stdlib's
+`sys_chan_winsz` and `sys_chan_winsz_px`. Measured: an AGNOS build that calls
+`tty_winsize` fails under 6.7.11 and 6.7.21 and builds under 6.7.22 and 6.7.24;
+one that does not call it builds under 6.7.21 with two warnings. Linux builds
+still fail under 6.7.1 and build from 6.7.2.
+
+### Changed — AGNOS
+
+- **`tty_winsize(fd)`**, and `tty_winsize_or` through it: when `fd` is a `#97`
+  channel whose emulator set a size (agnos 1.57.17 and later), that window's
+  rows and columns, whether or not the framebuffer console is up. Any other `fd`,
+  a window that was never sized, and an older kernel answer as in 1.7.1: the
+  console's grid, or -1 when the console is not up.
+- **`tty_winsize_px(fd, …)`**: that window's pixel size too, or 0 × 0 when the
+  emulator gave none. agnos answers the grid and the pixels in two calls, so the
+  grid is read again after the pixels. If a resize landed between them, the new
+  grid comes with 0 × 0, "not reported", never with the other window's pixels.
+- An unsized window keeps the console's grid rather than -1, because chakshu
+  exits when `tty_winsize` fails and puka 0.7.3 does not set a size yet. Inside
+  puka nothing changes until it does.
+
+### Tests
+
+- `tests/agnos_live.cyr` 71 → **129**, on a real agnos kernel. The suite plays
+  the emulator and spawns itself as the program in the window: a window never
+  sized, sized, set to the same size, changed in pixels alone, and sized in cells
+  alone. After each, the grid, the pixels, and what a **`TTY_SIGMASK_WINCH`
+  signalfd** reads: 28 once for a change, nothing for the same size. darshana had
+  not run that signalfd before. A second program reads `tty_winsize_px` without
+  a pause while its window is resized 50 times.
+- `tests/agnos.tcyr` 47 → **49**: the channel query refuses an out-of-range `fd`
+  before any call.
+- **Eight planted defects, each caught**: the console's grid always, -1 for an
+  unsized window, no re-read, a re-read whose pixels are kept, pixels swapped,
+  pixels always 0, the WINCH mask one bit off, and no range check. The two
+  re-read defects fail on the resize race alone, with 24 and 27 mixed answers in
+  100 resizes.
+- On the released agnos 1.57.12 and 1.57.16, which lack the call, a probe got the
+  console's grid and 0 × 0 pixels, on the console and inside a window. Under
+  mirshi 1.13.1 it got the same, and neither call printed an `ENOSYS` line.
+- All 16 gates pass, with the suites on x86_64, under qemu-aarch64 and under
+  `CYRIUS_DCE=1`. The live suite also passes in an `ubuntu:26.04` container with
+  `ci.yml`'s packages. On a Raspberry Pi 4 the unit suite passes 450 (sized TTY),
+  pty 139 and identity 33.
+
+### Changed — tooling
+
+- `scripts/agnos-live.sh` needs agnos 1.57.17 or later (was 1.57.13), since the
+  suite sets a window's size.
+- `scripts/syscall-audit.sh` allows the two new wrappers, and
+  `scripts/platform-gate.sh` keeps them inside the AGNOS gate, with a self-test.
+
 ## [1.7.1] — 2026-12-24
 
 A patch: **no code a consumer compiles changed.** darshana moves to cyrius

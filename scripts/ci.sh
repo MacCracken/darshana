@@ -51,7 +51,7 @@ pin() {
 EXPECT_UNIT=446
 EXPECT_PTY=139
 EXPECT_IDENTITY=33
-EXPECT_AGNOS=47
+EXPECT_AGNOS=49
 
 # check_total <label> <expected> <file-with-suite-output>
 check_total() {

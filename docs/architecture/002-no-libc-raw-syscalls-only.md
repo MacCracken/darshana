@@ -13,7 +13,9 @@ through the Cyrius stdlib's thin `sys_*` wrapper for it:
 - termios is `sys_ioctl(fd, TCGETS|TCSETS, &buf)` against a 60-byte buffer
   whose field offsets are hardcoded from `asm-generic/termbits.h`
 - window size is `sys_ioctl(fd, TIOCGWINSZ, &ws)` against an 8-byte struct, or
-  agnos `sys_winsize()` (#60) on the AGNOS arm
+  agnos `sys_winsize()` (#60) on the AGNOS arm, and since 1.8.0
+  `sys_chan_winsz(fd)` / `sys_chan_winsz_px(fd)` (#97) for a terminal
+  emulator's window
 - on the AGNOS arm since 1.5.0, the console's echo and typeahead are
   `sys_console_mode(set, clear)` (#110) and what an fd is `sys_fd_kind(fd)`
   (#111). The stdlib's `sys_fd_kind` answers its own tagged socket fds without

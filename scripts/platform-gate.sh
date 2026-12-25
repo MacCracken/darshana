@@ -58,6 +58,8 @@
 # `FDK_CONSOLE`, `FDK_CHAN`, `CM_NOECHO` and `CM_FLUSH`. The stdlib defines
 # all six only for agnos, so one used outside the gate breaks every Linux
 # build; they join the agnos tokens.
+#
+# v1.8.0: so do `sys_chan_winsz` and `sys_chan_winsz_px`, for the same reason.
 
 set -eu
 
@@ -115,7 +117,7 @@ run() {
         check_peers "$f"
         r=$(check_gate "$f" '(SYS_IOCTL|sys_ioctl|TCGETS|TCSETS|TIOCGWINSZ)' CYRIUS_TARGET_LINUX "Linux ioctl")
         [ -n "$r" ] && lin_report="$lin_report $r"
-        r=$(check_gate "$f" 'sys_winsize|sys_read_nb|sys_console_mode|sys_fd_kind|FDK_CONSOLE|FDK_CHAN|CM_NOECHO|CM_FLUSH' CYRIUS_TARGET_AGNOS "agnos syscall")
+        r=$(check_gate "$f" 'sys_winsize|sys_read_nb|sys_console_mode|sys_fd_kind|sys_chan_winsz|FDK_CONSOLE|FDK_CHAN|CM_NOECHO|CM_FLUSH' CYRIUS_TARGET_AGNOS "agnos syscall")
         [ -n "$r" ] && agn_report="$agn_report $r"
     done
     # The gates must exist SOMEWHERE — a corpus-driven check that finds no
@@ -162,6 +164,9 @@ if [ "${1:-}" = "--self-test" ]; then
         termios.cyr 'fn _probe_cm() { return sys_console_mode(0, 0); }'
     probe "agnos FDK_CONSOLE outside the AGNOS gate" "outside the CYRIUS_TARGET_AGNOS gate" \
         termios.cyr 'var _probe_fk = FDK_CONSOLE;'
+    # The channel window-size call after the AGNOS #endif (v1.8.0).
+    probe "agnos sys_chan_winsz outside the AGNOS gate" "outside the CYRIUS_TARGET_AGNOS gate" \
+        termios.cyr 'fn _probe_cw() { return sys_chan_winsz(0); }'
     # The PEER rule (v1.2.1): a third definition of a peer, ungated — the
     # shape of a Linux signalfd body moved below the AGNOS #endif.
     probe "a platform peer defined outside both gates" "is not one-per-gate" \

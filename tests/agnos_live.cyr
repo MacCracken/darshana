@@ -4,18 +4,24 @@
 # Linux kernel under other numbers, so every AGNOS peer that makes a call
 # had compile coverage only. This file runs on agnos itself:
 # scripts/agnos-live.sh builds it with `--agnos`, seeds it as /bin/agnsh on
-# an ext2 root, boots a real agnos kernel (>= 1.57.13) in QEMU, and reads
+# an ext2 root, boots a real agnos kernel (>= 1.57.17) in QEMU, and reads
 # the result from the serial log, where the console's output goes.
+#
+# It is also the program inside a terminal emulator's window (v1.8.0). Only
+# a process born on the emulator's channel can read that window's size, so
+# the suite plays the emulator and spawns itself as `/bin/agnsh window` and
+# `/bin/agnsh race`. Those roles print nothing: their stdout is the channel,
+# and they answer with records the suite asserts on.
 #
 # It is a `.cyr`, not a `.tcyr`, so a bare `cyrius test` never runs it on
 # the host. Do not run it on Linux: `tty_isatty` there would issue agnos
 # winsize#60, which is Linux `exit`.
 #
-# What it cannot reach: the old-kernel answers, which need a kernel older
-# than 1.57.13; the flush itself, which needs typed keys to discard; and the
-# console's SIGWINCH post, which needs agnos's TTY_SELFTEST geometry knob.
-# agnos's own tty-smoke proves that post goes to a bit-28 signalfd watcher;
-# TTY_SIGMASK_WINCH's value is pinned in tests/agnos.tcyr.
+# What it cannot reach: the old-kernel answers, which need an older kernel;
+# the flush itself, which needs typed keys to discard; and the CONSOLE's
+# SIGWINCH post, which needs agnos's TTY_SELFTEST geometry knob. agnos's own
+# tty-smoke proves that post goes to a bit-28 signalfd watcher, and the
+# window's own post is read here through TTY_SIGMASK_WINCH.
 
 include "src/main.cyr"
 
@@ -32,7 +38,131 @@ fn _sigmask() {
     return old;
 }
 
+# Two counts in one i64, so one assertion covers both.
+fn _pair(hi, lo) {
+    return hi * 100000 + lo;
+}
+
+# tty_winsize(fd) as _pair(rows, cols), or -1.
+fn _grid(fd) {
+    var r = 0;
+    var c = 0;
+    if (tty_winsize(fd, &r, &c) != 0) { return 0 - 1; }
+    return _pair(r, c);
+}
+
+# ---- the program inside the window ----------------------------------------
+
+# `window`: for each byte from the emulator, answer one 64-byte record of what
+# darshana says about the window now. Ends when the emulator closes its end.
+#   +0 tty_winsize(1)   +8 tty_winsize_px's rc    +16 its grid   +24 its pixels
+#   +32 +40 tty_read_signal, twice, on a TTY_SIGMASK_WINCH signalfd
+#   +48 tty_winsize of a file, which is not the window     +56 tty_isatty(1)
+fn role_window() {
+    var sfd = tty_open_signalfd(TTY_SIGMASK_WINCH);
+    var f = file_open("/bin/agnsh", 0, 0);
+    var b[8];
+    var rec[64];
+    while (sys_read(0, &b, 1) == 1) {
+        var r = 0;
+        var c = 0;
+        var x = 0;
+        var y = 0;
+        store64(&rec + 0, _grid(1));
+        store64(&rec + 8, tty_winsize_px(1, &r, &c, &x, &y));
+        store64(&rec + 16, _pair(r, c));
+        store64(&rec + 24, _pair(x, y));
+        store64(&rec + 32, tty_read_signal(sfd));
+        store64(&rec + 40, tty_read_signal(sfd));
+        store64(&rec + 48, _grid(f));
+        store64(&rec + 56, tty_isatty(1));
+        sys_write(1, &rec, 64);
+    }
+    return 0;
+}
+
+# The two windows `race` flips between, and how long it looks.
+var RACE_FLIPS = 50;
+var RACE_MS = 5000;
+
+# `race`: read tty_winsize_px without a pause while the emulator flips the
+# window between 30x100 (800x480 px) and 40x120 (960x640 px), until it has
+# seen RACE_FLIPS changes or RACE_MS has passed. Then one record:
+#   +0 answers pairing one window's cells with the other's pixels, or neither
+#   +8 changes seen   +16 answers with the pixels   +24 answers with 0 x 0
+fn role_race() {
+    var mixed = 0;
+    var flips = 0;
+    var whole = 0;
+    var unknown = 0;
+    var last = 0;
+    var t0 = sys_uptime_ms();
+    while (flips < RACE_FLIPS && sys_uptime_ms() - t0 < RACE_MS) {
+        var r = 0;
+        var c = 0;
+        var x = 0;
+        var y = 0;
+        tty_winsize_px(1, &r, &c, &x, &y);
+        var g = _pair(r, c);
+        var p = _pair(x, y);
+        var own = 0 - 1;
+        if (g == _pair(30, 100)) { own = _pair(800, 480); }
+        if (g == _pair(40, 120)) { own = _pair(960, 640); }
+        if (p == 0) { unknown = unknown + 1; }
+        elif (p == own) { whole = whole + 1; }
+        else { mixed = mixed + 1; }
+        if (g != last) { flips = flips + 1; }
+        last = g;
+    }
+    var rec[32];
+    store64(&rec + 0, mixed);
+    store64(&rec + 8, flips);
+    store64(&rec + 16, whole);
+    store64(&rec + 24, unknown);
+    sys_write(1, &rec, 32);
+    return 0;
+}
+
+# ---- the emulator ----------------------------------------------------------
+
+# Open a window: mint a channel, give the far end to `line` as its stdio, and
+# return the end the emulator keeps, or -1. `born` 1 sizes it before the
+# spawn, 0 leaves it unsized. The child's pid goes through `out_pid`.
+fn _open_window(line, born, out_pid) {
+    var ends[16];
+    if (sys_chan_mint(&ends) != 0) { return 0 - 1; }
+    var mine = load64(&ends);
+    if (born == 1) { sys_chan_winsz_set(mine, 100, 30, 800, 480); }
+    if (sys_chan_endow_stdio(load64(&ends + 8)) < 0) { return 0 - 1; }
+    store64(out_pid, sys_spawn_path(line, strlen(line)));
+    return mine;
+}
+
+# Ask the `window` role what it sees and check the answer: `grid` and `px` as
+# _pair, `sig` the signal its WINCH signalfd reads (0: none).
+fn _expect_window(mine, grid, px, sig, console) {
+    var rec[64];
+    for (var i = 0; i < 64; i = i + 8) { store64(&rec + i, 0 - 9); }
+    sys_chan_send(mine, "?", 1);
+    assert_eq(sys_read(mine, &rec, 64), 64, "the program in the window answers");
+    assert_eq(load64(&rec + 0), grid, "tty_winsize: the grid");
+    assert_eq(load64(&rec + 8), 0, "tty_winsize_px returns 0");
+    assert_eq(load64(&rec + 16), grid, "tty_winsize_px: the same grid");
+    assert_eq(load64(&rec + 24), px, "tty_winsize_px: the pixels");
+    assert_eq(load64(&rec + 32), sig, "TTY_SIGMASK_WINCH: the signal");
+    assert_eq(load64(&rec + 40), 0, "and only once");
+    assert_eq(load64(&rec + 48), console, "a file in the same process: the console's grid");
+    assert_eq(load64(&rec + 56), 1, "the window is a terminal");
+    return 0;
+}
+
 fn main() {
+    if (argc() == 2) {
+        alloc_init();
+        if (streq(argv(1), "window") == 1) { return role_window(); }
+        if (streq(argv(1), "race") == 1) { return role_race(); }
+        return 1;
+    }
     alloc_init();
     println("DARSHANA-LIVE-BEGIN");
 
@@ -130,6 +260,60 @@ fn main() {
     assert_eq(tty_winsize_px(1, &prows, &pcols, &pxw, &pxh), 0, "tty_winsize_px answers");
     assert_eq(prows * 100000 + pcols, rows * 100000 + cols, "...with tty_winsize's grid");
     assert_eq(pxw + pxh, 0, "...and 0 x 0 pixels, written");
+
+    # v1.8.0 — a terminal emulator's window has its own size. 30x100 and
+    # 40x120 are neither each other's transpose nor any console's grid.
+    var console = _pair(rows, cols);
+    var pid = 0 - 1;
+    test_group("agnos live — a window the emulator never sized");
+    var win = _open_window("/bin/agnsh window", 0, &pid);
+    assert(win >= 0 && pid >= 0, "a program runs in a terminal emulator's window");
+    _expect_window(win, console, 0, 0, console);
+    test_group("agnos live — a window sized 30x100, 800x480 px");
+    assert_eq(sys_chan_winsz_set(win, 100, 30, 800, 480), 0, "the emulator sets it");
+    _expect_window(win, _pair(30, 100), _pair(800, 480), 28, console);
+    test_group("agnos live — the same size again: no signal");
+    assert_eq(sys_chan_winsz_set(win, 100, 30, 800, 480), 0, "the emulator sets it");
+    _expect_window(win, _pair(30, 100), _pair(800, 480), 0, console);
+    test_group("agnos live — the same grid, other pixels");
+    assert_eq(sys_chan_winsz_set(win, 100, 30, 960, 640), 0, "the emulator sets it");
+    _expect_window(win, _pair(30, 100), _pair(960, 640), 28, console);
+    test_group("agnos live — a window sized in cells alone");
+    assert_eq(sys_chan_winsz_set(win, 120, 40, 0, 0), 0, "the emulator sets it");
+    _expect_window(win, _pair(40, 120), 0, 28, console);
+    assert_eq(_grid(win), console, "the emulator's own end is not the window: the console's grid");
+    sys_chan_close(win);
+    assert_eq(sys_waitpid_block(pid), 0, "the program ends when its window closes");
+
+    # The grid and the pixels are two calls. Flip the size under a program
+    # that reads them without a pause: it must never pair one window's cells
+    # with the other's pixels.
+    test_group("agnos live — tty_winsize_px while the window is being resized");
+    win = _open_window("/bin/agnsh race", 1, &pid);
+    assert(win >= 0 && pid >= 0, "a program runs in a window born sized");
+    var race[32];
+    store64(&race, 0 - 9);
+    store64(&race + 8, 0 - 9);
+    store64(&race + 16, 0 - 9);
+    var got = 0 - CH_E_WOULDBLOCK;
+    while (got == 0 - CH_E_WOULDBLOCK) {
+        sys_chan_winsz_set(win, 120, 40, 960, 640);
+        got = sys_chan_recv(win, &race, 32);
+        sys_chan_winsz_set(win, 100, 30, 800, 480);
+    }
+    assert_eq(got, 32, "it answers");
+    assert_eq(load64(&race), 0, "no answer mixed two windows");
+    assert(load64(&race + 8) >= 20, "and it saw the size change at least 20 times");
+    assert(load64(&race + 16) > 0, "with the pixels reported");
+    print("race: flips ", 12);
+    fmt_int(load64(&race + 8));
+    print(", whole ", 8);
+    fmt_int(load64(&race + 16));
+    print(", unknown ", 10);
+    fmt_int(load64(&race + 24));
+    println("");
+    sys_chan_close(win);
+    assert_eq(sys_waitpid_block(pid), 0, "and exits");
 
     test_group("agnos live — the signalfd peers");
     var sfd = tty_open_signalfd(TTY_SIGMASK_EXIT);

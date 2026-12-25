@@ -30,5 +30,6 @@ Decisions about darshana — what we chose, the context, and the consequences we
 | [0007](0007-agnos-console-mode-and-fd-kind.md) | 1.5.0's AGNOS arms: `tty_isatty` per fd (console and a terminal emulator's channel), echo-off and flush on the console only, one probe per process with the 1.4.0 answers on older kernels, AGNOS builds on cyrius ≥ 6.7.11, and a live suite on a real agnos kernel | Accepted |
 | [0008](0008-isatty-scope-probe.md) | 1.6.0 adds `tty_isatty_is_per_fd()`, a no-argument 1/0 predicate saying whether `tty_isatty` answers about the fd (always on Linux; on AGNOS from agnos 1.57.13): the third exception to the second-consumer rule (owner decision), for darshini | Accepted |
 | [0009](0009-winsize-pixels.md) | 1.7.0 adds `tty_winsize_px`, the window's rows, columns and pixel size from one TIOCGWINSZ read, 0 where none is reported (always on AGNOS): the fourth exception to the second-consumer rule (owner decision), for kii's Sixel lane | Accepted |
+| [0010](0010-agnos-window-size.md) | 1.8.0 makes the AGNOS `tty_winsize` / `tty_winsize_px` answer with a terminal emulator window's own size once the emulator sets one; an unsized window and an older kernel keep the console's grid; AGNOS builds on cyrius ≥ 6.7.22 | Accepted |
 
 _This index was empty through v0.9.4 while two ADRs sat on disk; keep it current when adding one._

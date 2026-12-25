@@ -84,8 +84,11 @@ ALLOWED_SYSCALLS=""
 #   sys_console_mode  agnos #110, the console's echo and typeahead (AGNOS arm,
 #                     v1.5.0: tty_echo_off, tty_flush_input, tty_cooked)
 #   sys_fd_kind       agnos #111, what an fd is (AGNOS arm, v1.5.0)
+#   sys_chan_winsz    agnos #97 CH_WINSZ_GET, a terminal emulator window's
+#   sys_chan_winsz_px grid and its pixel size (AGNOS arm, v1.8.0). Reads
+#                     only: the set belongs to the emulator.
 # Do NOT reintroduce a local syscall-number definition (see v0.9.2).
-ALLOWED_WRAPPERS="sys_write sys_ioctl sys_sigprocmask sys_signalfd file_close sys_read sys_read_nb sys_winsize sys_console_mode sys_fd_kind"
+ALLOWED_WRAPPERS="sys_write sys_ioctl sys_sigprocmask sys_signalfd file_close sys_read sys_read_nb sys_winsize sys_console_mode sys_fd_kind sys_chan_winsz sys_chan_winsz_px"
 
 # Language builtins and control keywords, which are not calls to audit.
 BUILTINS="syscall load8 load16 load32 load64 store8 store16 store32 store64 if while else return for fn var"

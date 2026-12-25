@@ -19,7 +19,7 @@ Move the tag in your manifest and re-resolve:
 ```
 [deps.darshana]
 git     = "https://github.com/MacCracken/darshana.git"
-tag     = "1.7.1"
+tag     = "1.8.0"
 modules = ["dist/darshana.cyr"]
 ```
 
@@ -30,6 +30,36 @@ cyrius deps
 then rebuild and run your own suite. A consumer that resolves darshana by
 `path` reads the working tree, not the tag, so it picks up the bundle as soon as
 the tree changes; one that vendors `dist/darshana.cyr` by copy re-copies it.
+
+## 1.8.0
+
+⚠ **An AGNOS build needs cyrius 6.7.22 or later.** The AGNOS arm now calls the
+stdlib's `sys_chan_winsz` and `sys_chan_winsz_px`, which arrived in 6.7.22.
+Under 6.7.21 an AGNOS build that calls `tty_winsize`, `tty_winsize_or` or
+`tty_winsize_px` fails with `undefined function 'sys_chan_winsz'`; one that
+calls none of them builds, with that warning. Linux builds compile none of the AGNOS arm: their floor is
+still 6.7.2, and a build on 1.8.0 is byte-identical to one on 1.7.1.
+
+**On Linux, nothing changed.** On AGNOS, inside a terminal emulator's window,
+two calls stop answering for the console
+([ADR 0010](../adr/0010-agnos-window-size.md)):
+
+| `fd` on AGNOS | `tty_winsize`, `tty_winsize_or` | `tty_winsize_px` also gives |
+|---|---|---|
+| a terminal emulator's channel whose size is set (agnos ≥ 1.57.17) | that window's rows and columns; the console's grid through 1.7.1 | the window's pixels, or 0 × 0 if the emulator gave none |
+| anything else | the console's grid, as before | 0 × 0, as before |
+
+A `TTY_SIGMASK_WINCH` signalfd in such a window reads 28 when its size changes,
+pixels included. Call `tty_winsize` again then, as on Linux.
+
+What you can drop: a gate that ignores `tty_winsize` on AGNOS when stdout is a
+channel, once the emulator you run under sets its size.
+
+What stays:
+- **puka 0.7.3 does not set a size yet**, so inside it both calls still give the
+  console's grid. Nothing in your code has to change when it starts to.
+- A 0 from `tty_winsize` still does not show that `fd` is a terminal on AGNOS: a
+  file or a pipe gets the console's grid. Ask `tty_isatty`.
 
 ## 1.7.1
 
@@ -107,9 +137,9 @@ What stays:
 - A safety control that should fail closed, such as sanitizing names before
   they reach the screen, can keep reading `tty_isatty` alone. On an old kernel
   it then also sanitizes output going to a file, which is the safe direction.
-- The probe says nothing about `tty_winsize`. On AGNOS that reports the
-  console's grid whatever `fd` is, so inside a terminal emulator (puka) it is
-  the console's size, not the window's.
+- The probe says nothing about `tty_winsize`. Through 1.7.1 that reports the
+  console's grid on AGNOS whatever `fd` is, so inside a terminal emulator (puka)
+  it is the console's size, not the window's.
 - Under mirshi before 1.12.1 the first of `tty_isatty` and `tty_isatty_is_per_fd` to
   run prints the one `mirshi: ENOSYS agnos#110 -> -1` line, as in 1.5.0. They
   share one probe, so asking both prints no second line.

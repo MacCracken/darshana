@@ -10,10 +10,9 @@
 > [ADR 0003](../adr/0003-v1-api-freeze.md). Documentation is never a release
 > by itself; it rides the next one.
 
-## 1.7.x — patch
+## 1.8.x — patch
 
-**Nothing is open.** 1.7.1 closed the last two: the AGNOS signalfd rollback's
-test, and the live AGNOS suite as a CI gate.
+**Nothing is open.**
 
 ## 1.x.0 — minor (additive; consumer-driven)
 
@@ -23,21 +22,15 @@ the SGR scanner anuenue proposed ([ADR 0006](../adr/0006-sgr-scanner.md)),
 1.5.0 the AGNOS arms agnos 1.57.13 unblocked
 ([ADR 0007](../adr/0007-agnos-console-mode-and-fd-kind.md)), 1.6.0 the
 `tty_isatty` scope probe darshini asked for
-([ADR 0008](../adr/0008-isatty-scope-probe.md)), and 1.7.0 the window's pixel
-size for kii's Sixel lane ([ADR 0009](../adr/0009-winsize-pixels.md)). From here the CLAUDE.md rule
+([ADR 0008](../adr/0008-isatty-scope-probe.md)), 1.7.0 the window's pixel
+size for kii's Sixel lane ([ADR 0009](../adr/0009-winsize-pixels.md)), and 1.8.0
+a terminal emulator's own window size on AGNOS
+([ADR 0010](../adr/0010-agnos-window-size.md)). From here the CLAUDE.md rule
 applies again: a primitive is extracted when a **second** consumer needs it.
 
 *Always eligible:*
 - a new platform peer;
 - an AGNOS arm that becomes real when agnos grows the mechanism.
-  - **Ready: a terminal emulator's window size.** agnos 1.57.17 gives a #97
-    channel its own size in cells and pixels, and posts SIGWINCH to its
-    watching holders when it changes. `tty_winsize` and `tty_winsize_px` ignore
-    `fd` on AGNOS and answer with the console's grid, which is wrong inside an
-    emulator's window. The stdlib's `sys_chan_winsz` / `sys_chan_winsz_px`
-    arrived in cyrius 6.7.22, so taking them raises the AGNOS floor from 6.7.11
-    to 6.7.22, and the live suite can then run a `TTY_SIGMASK_WINCH` signalfd
-    too, which it cannot today.
   - Waiting on agnos: echo-off and flush inside a terminal emulator, which
     needs a call into the emulator's line discipline (none exists); and the
     console's pixel size for `tty_winsize_px`, which needs a call that reports

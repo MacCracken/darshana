@@ -99,6 +99,8 @@ digests are unchanged.
   the console's size, not the emulator window's. bannermanor's console-only gate
   exists for that question, which nobody has asked darshana to answer.
   A consumer sizing a grid from `tty_winsize` on AGNOS should know it.
+  *(Since 1.8.0 `tty_winsize` answers with the window's own size once the
+  emulator sets one, [ADR 0010](0010-agnos-window-size.md).)*
 
 ## Alternatives considered
 

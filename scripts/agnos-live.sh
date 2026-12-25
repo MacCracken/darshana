@@ -23,7 +23,7 @@
 # runner had no kernel to boot.)
 #
 # Inputs without --pinned, read and never modified:
-#   AGNOS_KERNEL  default ${SIBLINGS_ROOT:-..}/agnos/build/agnos (>= 1.57.13)
+#   AGNOS_KERNEL  default ${SIBLINGS_ROOT:-..}/agnos/build/agnos (>= 1.57.17)
 #   GNOBOOT_EFI   default ${SIBLINGS_ROOT:-..}/gnoboot/build/BOOTX64.EFI
 #   OVMF          the edk2 / OVMF firmware the distribution installs
 # Env: LIVE_TIMEOUT seconds to wait for one boot (default 120);
@@ -40,7 +40,7 @@ SIB="${SIBLINGS_ROOT:-$ROOT/..}"
 KERNEL="${AGNOS_KERNEL:-$SIB/agnos/build/agnos}"
 EFI="${GNOBOOT_EFI:-$SIB/gnoboot/build/BOOTX64.EFI}"
 TIMEOUT="${LIVE_TIMEOUT:-120}"
-MIN_AGNOS="1.57.13"
+MIN_AGNOS="1.57.17"
 # The releases --pinned boots. To move one, change its version and take the
 # SHA-256 from that release's SHA256SUMS, in the same change.
 PIN_AGNOS="1.58.2"
@@ -49,7 +49,7 @@ PIN_GNOBOOT="0.10.0"
 PIN_GNOBOOT_SHA256="a980909496068be7e0b54d43d92d6964621ee41a91da6598ea5880eac0f68ca6"
 # The suite's assertion total, pinned like scripts/ci.sh's: a count that
 # moves by itself is a check that stopped running.
-EXPECT_LIVE=71
+EXPECT_LIVE=129
 
 void() { echo "agnos-live: VOID — $1 (nothing was measured)" >&2; exit 2; }
 fail() { echo "agnos-live: FAIL — $1" >&2; exit 1; }
@@ -99,7 +99,7 @@ done
 KVER=$(strings "$KERNEL" | grep -m1 -oE 'AGNOS kernel v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/.* v//')
 [ -n "$KVER" ] || void "cannot read the kernel version from $KERNEL"
 [ "$(printf '%s\n%s\n' "$MIN_AGNOS" "$KVER" | sort -V | head -1)" = "$MIN_AGNOS" ] \
-    || void "agnos $KVER predates $MIN_AGNOS, which added console_mode#110 and fd_kind#111"
+    || void "agnos $KVER predates $MIN_AGNOS, which gave a #97 channel its window size"
 echo "agnos-live: kernel v$KVER ($KERNEL)"
 
 WORK="$ROOT/build/agnos-live"

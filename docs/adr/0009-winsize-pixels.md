@@ -105,7 +105,9 @@ covers it.
   is no common default for a pixel size.
 - On AGNOS, ADR 0008's note still holds. winsize#60 reports the console's
   grid whatever `fd` is, and on a terminal emulator's channel that is not the
-  emulator window's size. `tty_winsize_px` inherits this.
+  emulator window's size. `tty_winsize_px` inherits this. *(Since 1.8.0 both
+  answer with the window's own size, pixels included, once the emulator sets
+  one, [ADR 0010](0010-agnos-window-size.md).)*
 
 ## Alternatives considered
 
