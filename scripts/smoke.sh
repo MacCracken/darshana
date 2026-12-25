@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # darshana smoke test — runs the compile-link smoke binary, verifies
 # its single line of output, and re-asserts the dist artifact is in
-# sync with the source modules. CI runs this in build-and-test;
+# sync with the source modules. CI runs this in the Linux x86_64 job;
 # contributors should run it before commit.
 #
 # Run it with bash, as CI and scripts/ci.sh do. (Through v1.1.3 this

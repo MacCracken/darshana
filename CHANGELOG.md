@@ -140,6 +140,10 @@ now fails a suite.
 - `scripts/agnos-live.sh` builds this tree whatever directory it is called from, ends
   its QEMU when it is stopped, and fails on a compiler warning, whose format it had
   wrong.
+- **CI runs one platform per job.** Linux x86_64, Linux aarch64 and AGNOS each have
+  their own, with a time limit. One "Build & Test" job ran all three in a row, so a
+  package install for AGNOS that hung held up the aarch64 suites and the bundle
+  checks. The install step is one shared action, `.github/actions/cyrius`.
 - `release.yml` verifies `SHA256SUMS` against the files before it publishes them; it
   could publish an empty one. Comments in both workflows no longer say that the
   toolchain's Ed25519 signature is checked: on a fresh runner it is not.

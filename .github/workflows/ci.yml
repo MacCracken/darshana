@@ -18,49 +18,19 @@ concurrency:
 permissions:
   contents: read
 
+# One platform per job, each on its own runner: a failure or a hang on one never
+# hides or holds up another. Every gate is a function in scripts/ci.sh (v1.1.4),
+# so a local `bash scripts/ci.sh <gate>` — or `all` — runs literally what CI
+# runs, and each gate's rationale lives beside its code there. Only environment
+# setup (the toolchain, the qemu apt-gets) is YAML.
 jobs:
-  build-and-test:
-    name: Build & Test
+  linux-x86_64:
+    name: Linux x86_64
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install Cyrius toolchain
-        # The cyrius.cyml `[package].cyrius` pin is the single source of truth
-        # for the toolchain version (CLAUDE.md "no hardcoded toolchain versions
-        # in CI YAML") — read the pin and hand it to the upstream installer.
-        #
-        # Do NOT hand-roll this by untarring the release asset into
-        # $HOME/.cyrius/{bin,lib}: that is the pre-6.5 layout. From 6.5.x
-        # `cyrius deps` resolves the stdlib snapshot from
-        # $HOME/.cyrius/versions/$CYRIUS_VERSION/lib and hard-fails with
-        # "pins version X but it is not installed" if only the flattened
-        # dirs exist. The installer lays out versions/<v>/{bin,lib} and
-        # symlinks bin/ + lib/ at it, and checks the tarball's SHA-256.
-        # Same pattern as patra / libro.
-        #
-        # The Ed25519 signature is NOT verified here. The installer checks it
-        # only when a cyrsign from an earlier install is already on the
-        # machine, and a fresh runner has none: it prints "signature check
-        # skipped", and what is left is HTTPS plus a SHA-256 file served from
-        # the same place as the tarball. (Corrected v1.8.1.)
-        #
-        # v1.1.4: the installer is fetched AT THE PINNED TAG, not from `main`,
-        # so a run gets the installer of the version it installs and not
-        # whatever a moving branch holds that day. The tag is derived from the
-        # same cyrius.cyml pin, so no version is hardcoded here.
-        run: |
-          set -e
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
-
-      # Every gate below is a function in scripts/ci.sh (v1.1.4), so a local
-      # `bash scripts/ci.sh <gate>` — or `all` — runs literally what CI runs.
-      # Each gate's rationale lives beside its code there. Only environment
-      # setup (the toolchain install above, the qemu apt-gets below) is YAML.
+      - uses: ./.github/actions/cyrius
 
       - name: Verify toolchain layout
         run: bash scripts/ci.sh toolchain
@@ -86,30 +56,6 @@ jobs:
       - name: Build + run examples
         run: bash scripts/ci.sh examples
 
-      - name: Cross-build + test the AGNOS arm
-        run: bash scripts/ci.sh agnos
-
-      - name: Install QEMU, OVMF and the image tools (for the live AGNOS suite)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            qemu-system-x86 ovmf parted mtools e2fsprogs binutils curl
-
-      - name: Test the AGNOS arm on a real agnos kernel (QEMU)
-        # Boots the released agnos and gnoboot that scripts/agnos-live.sh pins
-        # by SHA-256. Emulated, so it needs no /dev/kvm.
-        run: bash scripts/ci.sh agnos-live
-
-      - name: Install qemu-user (for the aarch64 arm)
-        run: |
-          sudo apt-get update -qq
-          # qemu-user, not qemu-user-static: on Ubuntu 26.04 qemu-user ships
-          # the static /usr/bin/qemu-aarch64 and replaces qemu-user-static.
-          sudo apt-get install -y -qq qemu-user
-
-      - name: Cross-build + test the aarch64 arm
-        run: bash scripts/ci.sh aarch64
-
       - name: Project smoke (scripts/smoke.sh)
         run: bash scripts/ci.sh project-smoke
 
@@ -119,9 +65,64 @@ jobs:
       - name: DCE parity check
         run: bash scripts/ci.sh dce
 
+  linux-aarch64:
+    name: Linux aarch64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/cyrius
+
+      - name: Verify toolchain layout
+        run: bash scripts/ci.sh toolchain
+
+      - name: Resolve dependencies
+        run: bash scripts/ci.sh deps
+
+      - name: Install qemu-user
+        timeout-minutes: 3
+        run: |
+          sudo apt-get update -qq
+          # qemu-user, not qemu-user-static: on Ubuntu 26.04 qemu-user ships
+          # the static /usr/bin/qemu-aarch64 and replaces qemu-user-static.
+          sudo apt-get install -y -qq qemu-user
+
+      - name: Cross-build + test
+        run: bash scripts/ci.sh aarch64
+
+  agnos:
+    name: AGNOS
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/cyrius
+
+      - name: Verify toolchain layout
+        run: bash scripts/ci.sh toolchain
+
+      - name: Resolve dependencies
+        run: bash scripts/ci.sh deps
+
+      - name: Cross-build + test
+        run: bash scripts/ci.sh agnos
+
+      - name: Install QEMU, OVMF and the image tools
+        timeout-minutes: 3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-system-x86 ovmf parted mtools e2fsprogs binutils curl
+
+      - name: Test on a real agnos kernel (QEMU)
+        # Boots the released agnos and gnoboot that scripts/agnos-live.sh pins
+        # by SHA-256. Emulated, so it needs no /dev/kvm.
+        run: bash scripts/ci.sh agnos-live
+
   security:
     name: Security scan
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -132,6 +133,7 @@ jobs:
   docs:
     name: Documentation
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 

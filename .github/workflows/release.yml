@@ -105,7 +105,7 @@ jobs:
         #
         # v1.1.4: fetched at the pinned tag, not `main`. The Ed25519 signature
         # is NOT verified on a fresh runner, only HTTPS plus the SHA-256 file
-        # beside the tarball: see the same step in ci.yml.
+        # beside the tarball: see .github/actions/cyrius.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"

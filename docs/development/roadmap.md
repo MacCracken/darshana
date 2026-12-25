@@ -12,14 +12,7 @@
 
 ## 1.8.x — patch
 
-**One item waits on an owner decision**; nothing else is open.
-
-- **Pin the toolchain tarball's hash.** On a fresh CI runner the only check on the
-  cyrius tarball is a SHA-256 from the same release, because the installer verifies
-  the Ed25519 signature only where an earlier install left a verifier. A hash kept in
-  this repository would close that. It changes CI alone, and is one more line to move
-  with the toolchain. Found in the
-  [1.8.1 audit](../audit/2026-12-24-audit.md).
+Nothing is open.
 
 ## 1.x.0 — minor (additive; consumer-driven)
 

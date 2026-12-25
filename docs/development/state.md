@@ -21,8 +21,7 @@ gate, 1.7.0 added `tty_winsize_px`
 `tty_isatty_is_per_fd()` ([ADR 0008](../adr/0008-isatty-scope-probe.md), for
 darshini), 1.5.0 the real AGNOS arms of `tty_echo_off`, `tty_flush_input` and
 `tty_isatty` ([ADR 0007](../adr/0007-agnos-console-mode-and-fd-kind.md)), and
-1.4.0 the SGR scanner. On the roadmap, one CI item waits on an owner decision and
-two AGNOS items wait on the agnos kernel.
+1.4.0 the SGR scanner. Two AGNOS items on the roadmap wait on the agnos kernel.
 
 ## Toolchain
 
@@ -33,7 +32,7 @@ two AGNOS items wait on the agnos kernel.
 | `lib/` | 25 modules, 937,911 bytes, each byte-identical to the pinned snapshot. It is output: rebuild with `rm -rf lib/ && cyrius deps` |
 | `cyrius.lock` | committed; `cyrius deps --verify` checks it. A vendored file outside the declared footprint is named by `cyrius deps` and kept (cyrius 6.7.12); `rm lib/<file> && cyrius deps` drops it and its lock row (6.7.13) |
 | aarch64 | `cyrius build --aarch64` / `cyrius test --aarch64` work on a stock install, which ships `cycc_aarch64`. Run under `qemu-aarch64`, or on real hardware with `ssh pi` (Raspberry Pi 4, Linux 7.0) |
-| CI runner | every job in `ci.yml` and `release.yml` runs on `ubuntu-26.04` (since 1.3.1), where `qemu-user` ships the static `qemu-aarch64`. The `agnos-live` gate has passed there since 1.7.1, emulated, in about 10 s |
+| CI runner | one job per platform since 1.8.1 (Linux x86_64, Linux aarch64, AGNOS), plus the security and docs jobs. Every job in `ci.yml` and `release.yml` runs on `ubuntu-26.04` (since 1.3.1), where `qemu-user` ships the static `qemu-aarch64`. The `agnos-live` gate has passed there since 1.7.1, emulated, in about 10 s |
 | CI actions | `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `softprops/action-gh-release` v3.0.3, each pinned by commit SHA |
 
 `cyrius build -v` names the compiler it resolved. The driver dispatches to the

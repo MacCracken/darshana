@@ -14,7 +14,8 @@
 # audit (v1.0.2): one implementation, two callers.
 #
 # What stays in the YAML is environment setup that is not a gate: the
-# toolchain install and the apt-gets of qemu and the image tools.
+# toolchain install (.github/actions/cyrius) and the apt-gets of qemu and the
+# image tools.
 #
 # Under GitHub Actions ($GITHUB_ACTIONS set) warnings and errors are
 # emitted as workflow annotations; locally they print plainly.
@@ -456,7 +457,7 @@ gate_docs() {
     local listed defined called
     listed="$(for g in $ALL_GATES; do echo "$g"; done | sort)"
     defined="$(declare -F | sed -n 's/^declare -f gate_//p' | tr _ - | sort)"
-    called="$(sed -nE 's/^ +(- )?run: bash scripts\/ci\.sh ([a-z0-9-]+)( +#.*)?$/\2/p' .github/workflows/ci.yml | sort)"
+    called="$(sed -nE 's/^ +(- )?run: bash scripts\/ci\.sh ([a-z0-9-]+)( +#.*)?$/\2/p' .github/workflows/ci.yml | sort -u)"
     if [ "$listed" != "$defined" ] || [ "$listed" != "$called" ]; then
         err "scripts/ci.sh's ALL_GATES, its gate_ functions and ci.yml disagree on the gate list"
         diff <(echo "$listed") <(echo "$defined") | sed 's/^/    functions: /'
@@ -475,8 +476,8 @@ gate_docs() {
 }
 
 # ---- driver --------------------------------------------------------------
-# Order matches CI: the build-and-test job's steps, then the security and
-# docs jobs (which CI runs in parallel).
+# CI runs these as five parallel jobs: Linux x86_64, Linux aarch64 and AGNOS,
+# each starting with toolchain and deps, then security and docs.
 ALL_GATES="toolchain deps smoke-binary lint unit pty identity examples agnos agnos-live aarch64 project-smoke distlib-drift dce security docs"
 
 run_gate() {

@@ -1,0 +1,40 @@
+name: Install Cyrius
+description: Install the toolchain cyrius.cyml pins, with cyrius's own install script
+
+# One copy for ci.yml's platform jobs. Check the repository out first: it reads
+# the pin from cyrius.cyml.
+runs:
+  using: composite
+  steps:
+    - name: Install Cyrius toolchain
+      # The cyrius.cyml `[package].cyrius` pin is the single source of truth
+      # for the toolchain version (CLAUDE.md "no hardcoded toolchain versions
+      # in CI YAML") — read the pin and hand it to the upstream installer.
+      #
+      # Do NOT hand-roll this by untarring the release asset into
+      # $HOME/.cyrius/{bin,lib}: that is the pre-6.5 layout. From 6.5.x
+      # `cyrius deps` resolves the stdlib snapshot from
+      # $HOME/.cyrius/versions/$CYRIUS_VERSION/lib and hard-fails with
+      # "pins version X but it is not installed" if only the flattened
+      # dirs exist. The installer lays out versions/<v>/{bin,lib} and
+      # symlinks bin/ + lib/ at it, and checks the tarball's SHA-256.
+      # Same pattern as patra / libro.
+      #
+      # The Ed25519 signature is NOT verified here. The installer checks it
+      # only when a cyrsign from an earlier install is already on the
+      # machine, and a fresh runner has none: it prints "signature check
+      # skipped", and what is left is HTTPS plus a SHA-256 file served from
+      # the same place as the tarball. (Corrected v1.8.1.)
+      #
+      # v1.1.4: the installer is fetched AT THE PINNED TAG, not from `main`,
+      # so a run gets the installer of the version it installs and not
+      # whatever a moving branch holds that day. The tag is derived from the
+      # same cyrius.cyml pin, so no version is hardcoded here.
+      shell: bash
+      run: |
+        set -e
+        CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+        echo "Installing Cyrius $CYRIUS_VERSION"
+        curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh
+        echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
